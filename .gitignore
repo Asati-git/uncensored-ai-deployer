@@ -10,3 +10,16 @@ blacklist.json
 # артефакты прогонов: в них попадают ключи из .env заказов
 _testruns/
 *.log
+# пресет по умолчанию у каждого свой
+preset.json
+preset.json.tmp
+blacklist.json.tmp
+# журнал аренд и сторож простоя — у каждого свои
+history.jsonl
+history.jsonl.tmp
+.env.idlewatch.lock
+.env.idlewatch.lock.tmp
+.env.idle.json
+.env.idle.json.tmp
+.env.deploying
+.env.idlewatch.daemon

@@ -19,6 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import deploy
 import hfmodels
+import history
+import idlewatch
 import localpc
 import localrun
 from clore import MARKET_TTL, PRICE_PERIOD_HOURS, Clore, CloreError, blocked_for, order_access, server_brief
@@ -41,6 +43,12 @@ SETTING_KEYS = {
     "TG_BOT_TOKEN": True,
     "TG_CHAT_ID": False,
     "EXCLUDE_HOSTS": False,
+    # сторож простоя: минут без запросов до отмены сервера (пусто = 60, 0 = выключен)
+    "IDLE_STOP_MIN": False,
+    # спекулятивное декодирование MTP для моделей с такими головами (1 — включить)
+    "SPEC_MTP": False,
+    # движок для моделей, которые умеет Strata: пусто — Strata, llamacpp — всегда llama.cpp
+    "ENGINE_PREF": False,
     # режим «Мой ПК»: ручная поправка, если железо определилось неверно (пусто = как есть)
     "PC_VRAM_GB": False,
     "PC_RAM_GB": False,
@@ -53,6 +61,7 @@ JOB_LOCK = threading.Lock()
 # Поднимается, когда заказ идущего деплоя отменили из UI: поток деплоя видит флаг и
 # останавливается, а не арендует следующий сервер вместо «неподнявшегося».
 JOB_STOP = threading.Event()
+IDLE_STOP = threading.Event()        # останавливает поток сторожа простоя при выходе
 
 # Имена, под которыми UI открывают законно. Запрос с любым другим Host — это чужая
 # страница, дотянувшаяся до локального порта (DNS rebinding), а не наш интерфейс.
@@ -308,6 +317,9 @@ def api_get(path, q):
     if path == "/api/state":
         return env_state()
 
+    if path == "/api/preset":
+        return {"preset": deploy.load_preset(), "path": deploy.PRESET_PATH}
+
     if path == "/api/models":
         return hfmodels.search(
             query=(q.get("q") or [""])[0].strip() or None,
@@ -327,8 +339,18 @@ def api_get(path, q):
         ref = (q.get("ref") or [""])[0]
         ctx = (q.get("ctx") or [""])[0]
         info = localpc.model_info_cached(ref, ctx=int(ctx) if ctx else None, token=token)
+        extra = {}
+        if info.get("strata"):
+            # требования Strata к серверу — для модели и для каждого кванта: UI переключает
+            # движок и квант без нового запроса
+            extra["strata_needs"] = hfmodels.strata_needs(info)
+            extra["strata_ctx"] = min(info.get("ctx") or hfmodels.STRATA_CTX, hfmodels.STRATA_CTX)
+            # квант, который Strata не примет, — False: UI для него оставит llama.cpp
+            extra["gguf_options"] = [{**o, "strata": hfmodels.strata_needs(info, o["weights_gib"])
+                                      if hfmodels.strata_quant_ok(o["path"]) else False}
+                                     for o in info.get("gguf_options") or []]
         # оценка «на моём ПК» едет вместе с карточкой: железо опрошено и закешировано
-        return {"model": {**info, "local": localpc.fit(info, localpc.pc(env)),
+        return {"model": {**info, **extra, "local": localpc.fit(info, localpc.pc(env)),
                           "access": model_access(info, token)}}
 
     if path == "/api/local/pc":
@@ -350,7 +372,9 @@ def api_get(path, q):
         ctx = (q.get("ctx") or [""])[0]
         p = localpc.pc(env)
         try:
-            info = localpc.model_info_cached(ref, ctx=int(ctx) if ctx else None, token=token)
+            # список «для домашнего ПК» — без чтения заголовков файлов: моделей там десятки
+            info = localpc.model_info_cached(ref, ctx=int(ctx) if ctx else None, token=token,
+                                             measure=False)
         except (RuntimeError, ValueError) as e:
             return {"ref": ref, "fit": {"status": "unknown", "text": str(e)}}
         return {"ref": ref, "fit": localpc.fit(info, p)}
@@ -411,13 +435,21 @@ def api_get(path, q):
         bal_usd = sum(a * rates.get(c, 0) for c, a in deploy.wallet_balances(clore).items())
         hidden = {}   # сколько серверов отсеял каждый фильтр — показываем под списком
         cpu_moe = (q.get("cpu_moe") or [""])[0] == "1"
-        return {"balance_usd": round(bal_usd, 2),
-                "max_hourly_usd": round(bal_usd, 2) if bal_usd else 0,
-                "hidden": hidden,
-                # эхом возвращаем режим: по нему UI понимает, что сортировка учитывала
-                # каналы памяти, и показывает их в карточке сервера
-                "cpu_moe": cpu_moe,
-                "offers": deploy.find_offers(
+        # Модель (из кэша карточки): по ней считаются контекст на каждом сервере и то,
+        # какая часть экспертов при выгрузке останется на картах
+        ref, info = (q.get("model") or [""])[0], None
+        if ref:
+            try:
+                mctx = int(num("mctx", 0) or 0) or None
+                info = localpc.model_info_cached(ref, ctx=mctx, token=token)
+                gguf = (q.get("gguf") or [""])[0]
+                opt = next((o for o in info.get("gguf_options") or [] if o["path"] == gguf), None)
+                if opt:
+                    info = {**info, "weights_gib": opt["weights_gib"], "vram_gib": opt["vram_gib"]}
+            except Exception as e:  # noqa — оценки справочные, список серверов важнее
+                print(f"  модель для оценок не прочиталась: {e}", flush=True)
+                info = None
+        offers = deploy.find_offers(
             clore,
             servers=servers,
             need_vram=num("vram", 0),
@@ -439,10 +471,50 @@ def api_get(path, q):
             sort=(q.get("sort") or ["value"])[0] if (q.get("sort") or [""])[0] in ("value", "price") else "value",
             balance_usd=bal_usd or None,
             hidden=hidden,
-            limit=int(num("limit", 30)))}
+            moe_fit=(hfmodels.moe_fit(info, info["weights_gib"], min(info["ctx"], hfmodels.MOE_CTX))
+                     if cpu_moe and info else None),
+            limit=int(num("limit", 30)))
+        # Какой контекст модель получит на каждом сервере — та же оценка, что у деплоя.
+        # Без неё в карточке модели «контекст 262k», а после аренды карты на 32 ГБ с Q8
+        # в OpenCode оказывалось 110k, и узнавали об этом уже по ошибке переполнения.
+        strata = (q.get("engine") or [""])[0] == hfmodels.ENGINE_STRATA
+        if info:
+            for o in offers:
+                # Strata держит длинный контекст почти бесплатно (KV после 32k — в RAM)
+                if strata:
+                    # Strata работает на одной карте: меньше требования — модель не поднимется
+                    card = (o.get("vram_gb") or 0) / max(o.get("gpu_count") or 1, 1)
+                    need = hfmodels.strata_needs(info)["vram_gib"]
+                    o["ctx_est"] = (min(info.get("ctx") or hfmodels.STRATA_CTX, hfmodels.STRATA_CTX)
+                                    if card >= need else 0)
+                else:
+                    o["ctx_est"] = hfmodels.server_ctx(info, o.get("vram_gb") or 0,
+                                                       o.get("gpu_count") or 1, cpu_moe)["ctx"]
+                # та же карта (и их число) с той же моделью уже арендовалась — показываем
+                # не оценку, а замер из журнала аренд
+                m = history.measured(o.get("gpu"), o.get("gpu_count"), info.get("repo_id"),
+                                     (q.get("gguf") or [""])[0] or None, o.get("vram_gb"),
+                                     ctx_model=None if strata else info.get("ctx"),
+                                     cpu_moe=None if strata else cpu_moe,
+                                     engine=hfmodels.ENGINE_STRATA if strata else info.get("engine"))
+                if m:
+                    o["measured"] = m
+        return {"balance_usd": round(bal_usd, 2),
+                "max_hourly_usd": round(bal_usd, 2) if bal_usd else 0,
+                "hidden": hidden,
+                # эхом возвращаем режим: по нему UI понимает, что сортировка учитывала
+                # каналы памяти, и показывает их в карточке сервера
+                "cpu_moe": cpu_moe,
+                "offers": offers}
 
     if path == "/api/blacklist":
         return {"servers": deploy.blacklist_load()}
+
+    if path == "/api/history":
+        return {"summary": history.summary(), "orders": history.recent(60)}
+
+    if path == "/api/idle":
+        return idlewatch.status()
 
     if path == "/api/job":
         with JOB_LOCK:
@@ -564,14 +636,30 @@ def api_post(path, body):
     if path == "/api/blacklist":
         # сервер мог попасть в список по разовой причине (упал Hugging Face, а не хост),
         # поэтому список обязан быть управляемым, а не только пополняемым
-        data = deploy.blacklist_load()
         if (body or {}).get("clear"):
-            data = {}
+            deploy._bl_write({})
         elif (body or {}).get("remove") is not None:
-            data.pop(str(body["remove"]), None)
-        with open(deploy.BLACKLIST_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
-        return {"ok": True, "servers": data}
+            deploy.blacklist_remove(body["remove"])
+        return {"ok": True, "servers": deploy.blacklist_load()}
+
+    if path == "/api/preset":
+        b = body or {}
+        bad = sorted(k for k in deploy.PRESET_FIELDS
+                     if isinstance(b.get(k), str) and ("\n" in b[k] or "\r" in b[k]))
+        if bad:
+            raise ValueError("значение должно быть одной строкой: " + ", ".join(bad))
+        if b.get("model"):
+            _num(b.get("max_price"), "цена")      # проверка: «abc» в цене не сохраняем
+        return {"ok": True, "preset": deploy.save_preset(b)}
+
+    if path == "/api/preset/deploy":
+        # тот же путь, что у кнопки «Арендовать и развернуть», только поля — из пресета
+        preset = deploy.load_preset()
+        if not preset.get("model"):
+            raise ValueError("пресет по умолчанию не задан")
+        body = {**preset, "force": bool((body or {}).get("force")),
+                "dry_run": bool((body or {}).get("dry_run"))}
+        path = "/api/deploy"
 
     if path == "/api/deploy":
         cfg = {
@@ -592,6 +680,8 @@ def api_post(path, body):
             "gpu_filter": (body.get("gpu_filter") or "").strip() or None,
             "image": (body.get("image") or "").strip() or None,
             "gguf_file": (body.get("gguf_file") or "").strip() or None,
+            # движок для моделей, которые умеет Strata: strata / llamacpp (иначе — авто)
+            "engine": body.get("engine") if body.get("engine") in ("strata", "llamacpp") else None,
             # эксперты MoE в оперативке: дешевле сервер ценой части скорости
             "cpu_moe": bool(body.get("cpu_moe")),
             # параллельная установка на всех выбранных серверах: остаётся самый быстрый
@@ -643,7 +733,8 @@ def api_post(path, body):
         # «Текущий сервер» продолжала показывать мёртвый заказ, и убрать её было нечем.
         # Теперь «уже неактивен» считается тем же исходом, что и успешная отмена.
         err = deploy.cancel_order_safe(cli(env, body), int(oid),
-                                       body.get("issue"), logf=job_log, attempts=2, pause=3)
+                                       body.get("issue"), logf=job_log, attempts=2, pause=3,
+                                       how="user")
         if err is not None:
             raise RuntimeError(f"заказ {oid} отменить не удалось — он продолжает "
                                f"оплачиваться: {err}")
@@ -700,7 +791,9 @@ def api_post(path, body):
                               "API_URL": url, "SSH": ssh, "MODEL_REPO": repo,
                               "CTX": str(ctx), "ENGINE": engine})
         deploy.update_opencode(url, key, repo.split("/")[-1] or None, logf=job_log,
-                               ctx=ctx, engine=engine or None)
+                               ctx=ctx, engine=engine or None,
+                               # у Strata нет /props: что модель рассуждает, говорим сами
+                               reasoning=True if engine == hfmodels.ENGINE_STRATA else None)
         warn = None
         if not m["repo"] and not same:
             warn = ("сервер не сообщил, какая на нём модель (заказ старой версии) — "
@@ -874,6 +967,10 @@ def main():
     url = f"http://{args.host}:{args.port}/"
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     threading.Thread(target=_market_warmer, daemon=True).start()
+    # Сторож простоя: отменяет наш сервер, к которому час никто не обращался. Если он уже
+    # работает фоновым процессом (после deploy.bat), поток ждёт и подхватит, когда тот выйдет
+    threading.Thread(target=idlewatch.run, kwargs={"stop": IDLE_STOP, "daemon": False},
+                     daemon=True).start()
     print(f"UncensoredAI UI: {url}  (Ctrl+C чтобы остановить)", flush=True)
     if not args.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()

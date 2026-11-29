@@ -46,6 +46,33 @@
 
 <!-- ───────── модель ───────── -->
 <section class="page active" id="page-model">
+  <!-- Пресет по умолчанию: что ставится одной кнопкой здесь и запуском deploy.bat без
+       флагов. Ключи в пресет не входят — они общие, из вкладки «Настройки» (.env). -->
+  <div class="card only-clore" id="preset-card">
+    <h2>Пресет по умолчанию</h2>
+    <p class="muted">Модель и ограничения, которые ставятся одной кнопкой — здесь или запуском
+      <code>deploy.bat</code> без флагов. Ключи Clore, HF и вашего API берутся из вкладки «Настройки».</p>
+    <div class="row filters">
+      <label>Модель<input id="p-model" type="text" placeholder="owner/name или ссылка HF" spellcheck="false"></label>
+      <label>Квант (GGUF-файл)<input id="p-gguf" type="text" placeholder="пусто = подберётся сам" spellcheck="false"></label>
+      <label>Контекст<input id="p-ctx" type="number" min="2048" step="1024" placeholder="пусто = по модели"></label>
+      <label>Цена ≤ $/ч<input id="p-price" type="text" placeholder="пусто = любая"></label>
+      <label>Тип заказа<select id="p-order">
+        <option value="on-demand">on-demand</option>
+        <option value="spot">spot (дешевле, могут перебить)</option>
+      </select></label>
+      <label class="check" title="Только для MoE-моделей на llama.cpp: дешевле сервер, ниже скорость"><input id="p-cpu-moe" type="checkbox"> эксперты в RAM</label>
+    </div>
+    <div id="p-note" class="muted"></div>
+    <div class="row">
+      <button id="btn-p-take" class="ghost" title="Подставить модель, квант, контекст и фильтры серверов, выбранные сейчас на вкладках «Модель» и «Сервер»">Взять текущий выбор</button>
+      <button id="btn-p-save" class="primary">Сохранить пресет</button>
+      <button id="btn-p-clear" class="ghost">Удалить</button>
+      <button id="btn-p-dry" class="ghost">Проверить без аренды</button>
+      <button id="btn-p-deploy" class="primary">Развернуть пресет</button>
+    </div>
+  </div>
+
   <div class="card">
     <h2>Своя ссылка на Hugging Face</h2>
     <p class="muted">Можно вставить полный URL репозитория или просто <code>owner/name</code>.
@@ -323,6 +350,14 @@
   <div class="card">
     <h2>Мои заказы Clore <button id="btn-orders" class="ghost">⟳ обновить</button></h2>
     <div id="orders" class="list"></div>
+    <p id="idle-note" class="muted"></p>
+  </div>
+  <div class="card">
+    <h2>Журнал аренд <button id="btn-history" class="ghost">⟳ обновить</button></h2>
+    <p class="muted">Что обещал прогноз и что вышло на деле, сколько стоила каждая аренда — в том
+      числе серверы, которые так и не заработали. Хранится локально в <code>history.jsonl</code>.</p>
+    <div id="history-sum"></div>
+    <div id="history" class="list"></div>
   </div>
   <div class="card">
     <h2>Кошельки <button id="btn-wallets" class="ghost">⟳ обновить</button></h2>
@@ -358,6 +393,29 @@
         Clore не сообщает страну до аренды, поэтому такой заказ создаётся и сразу отменяется,
         а деплой идёт к следующему кандидату</span>
         <input id="s-EXCLUDE_HOSTS" type="text" placeholder=".ru, msk">
+      </label>
+      <label>Отменять простаивающий сервер через, мин <span class="muted">— если к модели столько
+        минут никто не обращался, заказ отменяется, чтобы не платить за пустой сервер. Пусто — 60,
+        0 — не отменять. Работает, пока открыт этот UI или после deploy.bat (в фоне)</span>
+        <input id="s-IDLE_STOP_MIN" type="number" min="0" step="5" placeholder="60">
+      </label>
+      <label>Движок для Qwen3.8-Flash-Next <span class="muted">— Strata держит частых экспертов в
+        видеопамяти и в ~4 раза быстрее llama.cpp; в карточке модели его можно переключить для
+        одного деплоя</span>
+        <select id="s-ENGINE_PREF">
+          <option value="">Strata (по умолчанию)</option>
+          <option value="llamacpp">всегда llama.cpp</option>
+        </select>
+      </label>
+      <label>Спекулятивное декодирование MTP <span class="muted">— для моделей, в файле которых
+        есть головы MTP (Qwen3.5+, GLM, DeepSeek): llama.cpp угадывает следующие токены и проверяет
+        их за один проход. Замер на RTX 5090 (Qwen3.8-27B Q8): 51 → 92–128 ток/с, но контекст
+        меньше — голове MTP нужна своя память (115k → 86k)</span>
+        <select id="s-SPEC_MTP">
+          <option value="">включено (по умолчанию)</option>
+          <option value="1">включено</option>
+          <option value="0">выключить — больше контекста</option>
+        </select>
       </label>
     </div>
     <div class="row">

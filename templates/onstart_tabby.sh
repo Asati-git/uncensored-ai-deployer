@@ -22,6 +22,7 @@ __COMMON__
 
 start_status
 stage packages
+check_gpus
 
 if [ ! -f /root/.setup_done ]; then
   install_base git curl python3 python3-venv python3-pip pciutils

@@ -14,6 +14,7 @@ import argparse
 import sys
 import time
 
+import history
 from clore import CloreError, order_access
 from deploy import (cancel_order_safe, cancel_pending, client, load_env, log, save_env_keys, tg,
                     wallet_balances)
@@ -96,6 +97,7 @@ def main():
 
     host = order_access(order).get("host") or "?"
     log(f"заказ {oid} отменён (сервер {order.get('si')}, {host})")
+    history.record("end", order=oid, how="stop")
     save_env_keys(blank)
 
     # Заказ уже отменён. Справка о балансе — необязательный шаг: разовый сбой сети на нём
@@ -107,6 +109,8 @@ def main():
         rate = rates.get(order.get("currency") or "")
         spent = ""
         if isinstance(spend, (int, float)):
+            if rate:
+                history.record("end", order=oid, how="stop", spend_usd=round(spend * rate, 4))
             spent = (f"\nПотрачено: ${spend * rate:.2f}" if rate
                      else f"\nПотрачено: {spend:.8f} {order.get('currency')}")
         tg(env, f"🗑 Clore: заказ {oid} отменён, сервер освобождён (веса удалены вместе "

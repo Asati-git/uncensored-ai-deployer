@@ -652,6 +652,14 @@ def ram_channels(server):
     return 2
 
 
+def _cuda_ver(v):
+    """Версия CUDA, которую тянет драйвер хоста: «13.2» -> 13.2; None — не сообщает."""
+    try:
+        return float(str(v).strip()) if v not in (None, "") else None
+    except ValueError:
+        return None
+
+
 def server_brief(server, rates=None):
     """Карточка сервера. Цены — в USD; валюта списания с баланса идёт отдельным полем."""
     count, name, vram = gpu_info(server)
@@ -663,12 +671,20 @@ def server_brief(server, rates=None):
         "gpu": name,
         "gpu_models": gpu_models(server),   # настоящие карты, важно для «Mixed GPUs»
         "gpu_count": count,
+        # Strata нужен драйвер с CUDA 12.9+ — у части хостов Clore он старше (12.2–12.8)
+        "cuda": _cuda_ver(server.get("cuda_version")),
         "vram_gb": vram,
         "ram_gb": round(float(specs.get("ram") or 0), 1),
         "disk": specs.get("disk"),
         "disk_speed": specs.get("disk_speed"),
         "cpu": specs.get("cpu"),
         "ram_channels": ram_channels(server),      # важно только при выгрузке в RAM
+        # доля хоста, которая достаётся арендатору (если площадка делит машину между
+        # несколькими арендаторами): каналы памяти общие, и на экспертах в RAM это видно
+        "host_share": float(specs.get("host_share") or 0) or None,
+        # потоков у всего хоста: вместе с числом ядер в названии CPU даёт число сокетов,
+        # а с ним — сколько каналов памяти на самом деле (у двухсокетного вдвое больше)
+        "cpu_threads": int(specs.get("cpu_threads") or 0) or None,
         # пропускная способность памяти карты, ГБ/с, если площадка её сообщает (Clore — нет)
         "mem_bw": float(specs.get("gpu_mem_bw") or 0) or None,
         "net_down": net_down(server),             # как показывает Clore (последний замер)

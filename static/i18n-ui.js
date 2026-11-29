@@ -17,6 +17,29 @@ Object.assign(window.I18N_EN.exact, {
   'проверяю…': 'checking…',
   'Обновить состояние': 'Refresh status',
   '1 · Модель': '1 · Model',
+  // ───────── пресет по умолчанию ─────────
+  'Пресет по умолчанию': 'Default preset',
+  'Модель и ограничения, которые ставятся одной кнопкой — здесь или запуском': 'The model and limits deployed with one button — here or by running',
+  'без флагов. Ключи Clore, HF и вашего API берутся из вкладки «Настройки».': 'without flags. Clore, HF and your API keys come from the «Settings» tab.',
+  'Квант (GGUF-файл)': 'Quant (GGUF file)',
+  'Контекст': 'Context',
+  'owner/name или ссылка HF': 'owner/name or HF link',
+  'пусто = подберётся сам': 'empty = picked automatically',
+  'пусто = по модели': 'empty = from the model',
+  'эксперты в RAM': 'experts in RAM',
+  'Только для MoE-моделей на llama.cpp: дешевле сервер, ниже скорость': 'MoE models on llama.cpp only: cheaper server, lower speed',
+  'Взять текущий выбор': 'Take current selection',
+  'Подставить модель, квант, контекст и фильтры серверов, выбранные сейчас на вкладках «Модель» и «Сервер»': 'Fill in the model, quant, context and server filters currently chosen on the «Model» and «Server» tabs',
+  'Сохранить пресет': 'Save preset',
+  'Развернуть пресет': 'Deploy preset',
+  'Удалить пресет по умолчанию?': 'Delete the default preset?',
+  'пресет удалён': 'preset deleted',
+  'пресет сохранён — deploy.bat теперь ставит его': 'preset saved — deploy.bat now deploys it',
+  'проверка пресета запущена': 'preset check started',
+  'деплой пресета запущен — следите за логом': 'preset deploy started — watch the log',
+  'сначала выберите модель ниже': 'pick a model below first',
+  'в пресете не указана модель': 'the preset has no model',
+  '«Цена ≤ $/ч» в пресете — число, например 0.5': 'The preset «Price ≤ $/h» must be a number, e.g. 0.5',
   '2 · Сервер': '2 · Server',
   '3 · Деплой': '3 · Deploy',
   '2 · Мой ПК': '2 · My PC',
@@ -95,6 +118,11 @@ Object.assign(window.I18N_EN.exact, {
     '— when VRAM is scarce and the model is big. For a huge MoE the second option is almost always cheaper.',
   'https://huggingface.co/owner/model-name или owner/model-name': 'https://huggingface.co/owner/model-name or owner/model-name',
   'Нативный контекст модели — сколько токенов она держит в одной сессии': 'Native context of the model — how many tokens it holds in one session',
+  'Нативный контекст модели — потолок, а не обещание: сколько войдёт на деле, зависит от видеопамяти сервера (см. список серверов)': 'Native context of the model — a ceiling, not a promise: how much actually fits depends on the server VRAM (see the server list)',
+  'контекст: не влезет': 'context: does not fit',
+  'контекст: модель не влезет': 'context: the model does not fit',
+  'после весов модели на кэш контекста не остаётся видеопамяти': 'after the model weights no VRAM is left for the context cache',
+  'весь контекст модели помещается в видеопамять': 'the whole model context fits in VRAM',
   'контекст': 'context',
   'Контекст. По умолчанию берётся нативный из конфига модели (у Qwen3.8 — 262k, у GLM-5.3 и DeepSeek V4 — 1M), а урезается, только если KV-кэш на нём дороже 16 GiB. Изменение применяется сразу — VRAM и список серверов пересчитываются':
     'Context. By default the native one from the model config is used (262k for Qwen3.8, 1M for GLM-5.3 and DeepSeek V4); it is cut only if its KV cache would cost more than 16 GiB. Changes apply immediately — VRAM and the server list are recalculated',
@@ -496,6 +524,11 @@ Object.assign(window.I18N_EN.exact, {
 });
 
 window.I18N_EN.patterns.push(
+  // ───────── пресет по умолчанию ─────────
+  [/^Пресет: сохранён(.*)$/, 'Preset: saved$1'],
+  [/^Пресет: не сохранён — нажмите «Сохранить пресет»(.*)$/, 'Preset: not saved — press «Save preset»$1'],
+  [/^Пресет: не задан — deploy\.bat возьмёт модель из \.env \(последнюю развёрнутую\)(.*)$/,
+    'Preset: not set — deploy.bat will take the model from .env (the last deployed one)$1'],
   // ───────── навигация по этапам ─────────
   [/^↩ Вернуться: (.+)$/, '↩ Back to: $1'],
   [/^Далее: (.+) →$/, 'Next: $1 →'],
@@ -512,6 +545,11 @@ window.I18N_EN.patterns.push(
   // ───────── поля и плейсхолдеры ─────────
   [/^контекст \((\d+)\)$/, 'context ($1)'],
   [/^контекст ([\d.]+[kM]?)$/, 'context $1'],
+  [/^контекст до ([\d.]+[kM]?)$/, 'context up to $1'],
+  [/^контекст ≈([\d.]+[kM]?) из ([\d.]+[kM]?)$/, 'context ≈$1 of $2'],
+  [/^контекст ([\d.]+[kM]?) — полный$/, 'context $1 — full'],
+  [/^на этом сервере войдёт ≈([\d\s ]+) токенов из ([\d\s ]+): остальную видеопамять занимают веса\. Больше контекста — карта крупнее или квант поменьше$/,
+    'this server fits ≈$1 of $2 tokens: model weights take the rest of the VRAM. For more context — a bigger card or a smaller quant'],
   [/^сохранён \((.+)\) — пусто = не менять$/, 'saved ($1) — empty = keep unchanged'],
 
   // ───────── ошибки-обёртки из app.js ─────────
@@ -718,4 +756,53 @@ Object.assign(window.I18N_EN.exact, {
 window.I18N_EN.patterns.push(
   [/^Модель закрытая; проверить доступ сейчас не вышло \((.+)\)\. Перед арендой деплой проверит его ещё раз\.$/,
     'The model is gated; access could not be checked right now ($1). The deploy will check it again before renting.'],
+);
+
+// ───────── журнал аренд, сторож простоя, MTP ─────────
+Object.assign(window.I18N_EN.exact, {
+  'Журнал аренд': 'Rental log',
+  'Что обещал прогноз и что вышло на деле, сколько стоила каждая аренда — в том числе серверы, которые так и не заработали. Хранится локально в':
+    'What the estimate promised and what actually happened, what each rental cost — including servers that never came up. Stored locally in',
+  'аренд пока не было': 'no rentals yet',
+  'Отменять простаивающий сервер через, мин': 'Cancel an idle server after, min',
+  '— если к модели столько минут никто не обращался, заказ отменяется, чтобы не платить за пустой сервер. Пусто — 60, 0 — не отменять. Работает, пока открыт этот UI или после deploy.bat (в фоне)':
+    '— if nobody has used the model for this many minutes, the order is cancelled so you don\'t pay for an idle server. Empty — 60, 0 — never cancel. Works while this UI is open or after deploy.bat (in the background)',
+  'Спекулятивное декодирование MTP': 'MTP speculative decoding',
+  '— для моделей, в файле которых есть головы MTP (Qwen3.5+, GLM, DeepSeek): llama.cpp угадывает следующие токены и проверяет их за один проход. Замер на RTX 5090 (Qwen3.8-27B Q8): 51 → 92–128 ток/с, но контекст меньше — голове MTP нужна своя память (115k → 86k)':
+    '— for models whose file contains MTP heads (Qwen3.5+, GLM, DeepSeek): llama.cpp guesses the next tokens and verifies them in one pass. Measured on an RTX 5090 (Qwen3.8-27B Q8): 51 → 92–128 tok/s, but less context — the MTP head needs its own memory (115k → 86k)',
+  'включено (по умолчанию)': 'on (default)',
+  'включено': 'on',
+  'выключить — больше контекста': 'off — more context',
+  'Сторож простоя выключен (настройка «Отменять простаивающий сервер через»): сервер оплачивается, пока вы его не отмените.':
+    'The idle watchdog is off (setting "Cancel an idle server after"): the server is billed until you cancel it.',
+  '✅ работает': '✅ running',
+  '✅ работал': '✅ worked',
+  '⏳ поднимается': '⏳ starting',
+  '— закрыт': '— closed',
+});
+window.I18N_EN.patterns.push(
+  [/^Сторож простоя: отменяет сервер после (\d+) мин без запросов(.*)$/, 'Idle watchdog: cancels the server after $1 min without requests$2'],
+  [/^контекст ([\d.]+[kM]?) · измерено$/, 'context $1 · measured'],
+  [/^контекст ([\d.]+[kM]?) \(измерено\)$/, 'context $1 (measured)'],
+  [/^замер прошлой аренды такой же карты с этой моделью: (.*)$/, 'measured on a previous rental of the same card with this model: $1'],
+  [/^Аренд:$/, 'Rentals:'],
+  [/^, поднялись$/, ', came up'],
+  [/^, не поднялись$/, ', failed'],
+  [/^Потрачено ≈$/, 'Spent ≈'],
+);
+
+// ───────── движок Strata ─────────
+Object.assign(window.I18N_EN.exact, {
+  'Движок для Qwen3.8-Flash-Next': 'Engine for Qwen3.8-Flash-Next',
+  '— Strata держит частых экспертов в видеопамяти и в ~4 раза быстрее llama.cpp; в карточке модели его можно переключить для одного деплоя':
+    '— Strata keeps the frequent experts in VRAM and is ~4× faster than llama.cpp; you can switch it for one deploy in the model card',
+  'Strata (по умолчанию)': 'Strata (default)',
+  'всегда llama.cpp': 'always llama.cpp',
+  '⚡ Strata — Flash-Next в 4 раза быстрее': '⚡ Strata — Flash-Next 4× faster',
+  'новый движок': 'new engine',
+});
+window.I18N_EN.patterns.push(
+  [/^⚡ Strata \(≈([\d.]+)× быстрее\)$/, '⚡ Strata (≈$1× faster)'],
+  [/^нужно RAM \(лучше (\d+)\)$/, 'RAM needed (better $1)'],
+  [/^нужно VRAM \(одна карта\)$/, 'VRAM needed (one card)'],
 );

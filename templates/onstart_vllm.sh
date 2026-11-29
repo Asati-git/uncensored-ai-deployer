@@ -11,6 +11,7 @@ API_KEY="${API_KEY:-__API_KEY__}"
 CTX="${CTX:-__CTX__}"
 QUANT="${QUANT:-__QUANT__}"
 TOOL_PARSER="${TOOL_PARSER:-__TOOL_PARSER__}"
+REASONING_PARSER="${REASONING_PARSER:-}"
 PORT="__PORT__"
 MODEL_DIR="/root/models/${MODEL_NAME}"
 
@@ -22,6 +23,7 @@ __COMMON__
 
 start_status
 stage packages
+check_gpus
 
 if [ ! -f /root/.setup_done ]; then
   install_base git curl python3 python3-venv python3-pip pciutils
@@ -89,9 +91,45 @@ export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:T
 # на hermes. ВАЖНО: список флагов есть только в `--help=all` — у обычного `--help` в свежих
 # версиях это короткая страница с группами конфигов, и проверка всегда давала ложный
 # отрицательный ответ, молча ломая вызовы инструментов для всех моделей.
-if [ -z "${TOOL_PARSER}" ] || ! vllm serve --help=all 2>/dev/null | grep -q -- "${TOOL_PARSER}"; then
-  echo "tool-call-parser ${TOOL_PARSER} недоступен, беру hermes"
+# Имя сверяем со списком зарегистрированных парсеров, а не grep по справке: подстрокой
+# «deepseek_v4» находился внутри «deepseek_v41», а неизвестное имя vLLM отвергает при старте.
+vllm_has() {  # vllm_has tool|reasoning ИМЯ
+  python3 - "$1" "$2" <<'PYCHK' 2>/dev/null
+import sys
+kind, name = sys.argv[1], sys.argv[2]
+try:
+    if kind == "tool":
+        from vllm.tool_parsers import ToolParserManager as M
+    else:
+        from vllm.reasoning import ReasoningParserManager as M
+    names = M.list_registered()
+except Exception:
+    sys.exit(2)
+sys.exit(0 if name in names else 1)
+PYCHK
+}
+if [ -z "${TOOL_PARSER}" ]; then
   TOOL_PARSER="hermes"
+else
+  vllm_has tool "${TOOL_PARSER}"; rc=$?
+  # список не прочитался (другая версия vLLM) — по старинке, по справке, но целым словом
+  if [ "$rc" -eq 2 ]; then
+    vllm serve --help=all 2>/dev/null | grep -qw -- "${TOOL_PARSER}"; rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    echo "tool-call-parser ${TOOL_PARSER} недоступен, беру hermes"
+    TOOL_PARSER="hermes"
+  fi
+fi
+# Парсер рассуждений: без него <think>… идёт прямо в ответ, а вызовы инструментов vLLM
+# ищет только в ответе — рассуждающая модель «не вызывает» инструменты
+REASON_ARG=""
+if [ -n "${REASONING_PARSER}" ]; then
+  if vllm_has reasoning "${REASONING_PARSER}"; then
+    REASON_ARG="--reasoning-parser ${REASONING_PARSER}"
+  else
+    echo "reasoning-parser ${REASONING_PARSER} в этой версии vLLM не найден — запускаю без него"
+  fi
 fi
 stage engine
 { set +x; } 2>/dev/null   # дальше без трассировки: в команде ключ API
@@ -104,7 +142,7 @@ setsid nohup vllm serve "${MODEL_DIR}" \
   --pipeline-parallel-size "${PP}" \
   ${ALLREDUCE_ARG} \
   --gpu-memory-utilization 0.92 \
-  --enable-auto-tool-choice --tool-call-parser "${TOOL_PARSER}" \
+  --enable-auto-tool-choice --tool-call-parser "${TOOL_PARSER}" ${REASON_ARG} \
   ${QUANT_ARG} > /root/engine.log 2>&1 < /dev/null &
 set -x
 echo "ONSTART DONE $(date)"

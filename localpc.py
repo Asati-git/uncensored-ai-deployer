@@ -477,13 +477,18 @@ _INFO_LOCK = threading.Lock()
 INFO_TTL = 1800
 
 
-def model_info_cached(ref, ctx=None, token=None):
-    key = (hfmodels.normalize_ref(ref), ctx)
+def model_info_cached(ref, ctx=None, token=None, measure=True):
+    key = (hfmodels.normalize_ref(ref), ctx, measure)
     with _INFO_LOCK:
         hit = _INFO.get(key)
+        if not hit and ctx:
+            # модель, прочитанная без явного контекста, — та же запись, если её контекст
+            # по умолчанию совпал с запрошенным: перечитывать репозиторий незачем
+            hit = next((v for k, v in _INFO.items()
+                        if k[0] == key[0] and k[2] == measure and v[1].get("ctx") == int(ctx)), None)
         if hit and time.time() - hit[0] < INFO_TTL:
             return hit[1]
-    info = hfmodels.model_info(ref, ctx=ctx, token=token)
+    info = hfmodels.model_info(ref, ctx=ctx, token=token, measure=measure)
     with _INFO_LOCK:
         _INFO[key] = (time.time(), info)
     return info

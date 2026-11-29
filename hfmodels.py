@@ -8,7 +8,10 @@ hfmodels.py — поиск актуальных uncensored-моделей на H
 import concurrent.futures
 import datetime
 import json
+import os
 import re
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -36,6 +39,86 @@ _UNCENSORED_RE = re.compile(
 ENGINE_TABBY = "tabby"        # ExLlamaV3/V2 (.exl3/.exl2) -> TabbyAPI
 ENGINE_LLAMACPP = "llamacpp"  # GGUF -> llama.cpp server
 ENGINE_VLLM = "vllm"          # safetensors fp16/awq/gptq/fp8 -> vLLM
+ENGINE_STRATA = "strata"      # GGUF избранных MoE -> Strata (горячие эксперты в VRAM)
+
+# ───────── Strata ─────────
+# Strata (github.com/Niko1221/Strata, MIT) — движок для больших MoE: все эксперты лежат в
+# оперативке, самые частые из них кэшируются в видеопамяти, промах считает CPU параллельно с
+# GPU, плюс спекуляция MTP. Замер 2026-11-29 на одних и тех же весах (Qwen3.8-Flash-Next
+# IQ3_S): RTX 5090 — 165–204 ток/с против 44–45 у llama.cpp с экспертами в RAM, промпт
+# 7000–8800 ток/с против 520–560; RTX 4090 — 131–162 против 39–40. Качество на наших
+# задачах то же (7/7 на коде и агентная задача).
+#
+# Поднимает он не всё: только архитектуры, под которые в нём есть свой граф. Ключ — имя
+# архитектуры из заголовка GGUF; чужие сборки этих архитектур (расцензуренные в том числе)
+# он принимает как «свою сборку» (strata launch --model-path … --custom-label …).
+STRATA_RELEASE = "v0.2.23"
+STRATA_INSTALL_SHA256 = "d67f9fb21904dad2f19909452e67b79ba7f0fc93454b9447c3a02b91fc0002e4"
+STRATA_MIN_CUDA = 12.9        # готовые движки: CUDA 12.9 (драйвер 575.51+) и 13.0 (580.65+)
+STRATA_MIN_CC = 7.5           # общее для обоих пакетов движка: sm_75 и новее
+STRATA_MIN_VRAM_GIB = 11.0    # плотная часть + KV первых 32k + буферы; остальное — кэш экспертов
+STRATA_CTX = 131072           # KV после первых 32k уходит в RAM, длинный контекст почти бесплатен
+STRATA_ARCHS = {
+    "qwen4exp": {
+        "title": "Qwen3.8-Flash-Next",
+        # Голова MTP для спекуляции — готовый пак Strata из репозитория SC117. Это стоковая
+        # голова Qwen (не расцензуренная), годится любой сборке Flash-Next: каждый
+        # предложенный ею токен всё равно проверяет основная модель. Закреплена ревизией.
+        "mtp_repo": "SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF",
+        "mtp_rev": "90a3350cd800ec1fe0d1660a38414ad9e985782f",
+        "mtp_files": ["strata/rt/dense.bin", "strata/rt/dense.txt", "strata/rt/experts.bin",
+                      "strata/rt/draft_vocab.bin"],
+        "drafting": "mtp",
+        # чем быстрее модель на Strata, чем на llama.cpp с экспертами в RAM (замер выше)
+        "speedup": 4.0,
+    },
+}
+
+
+def strata_recipe(arch):
+    """Что нужно Strata для этой архитектуры GGUF, или None — Strata её не поднимает."""
+    return STRATA_ARCHS.get(str(arch or "").lower())
+
+
+# Кванты Flash-Next, которые Strata не принимает (сверено по коду его упаковщика и ядер и
+# заголовкам файлов): эксперты в Q2_K/Q3_K_S смешаны с Q4_0 так, что не совпадают ни с одной
+# раскладкой каталога; IQ1_S, BF16/F16 — нет ядер; варианты «-MTP» orcarouter — другое число
+# тензоров; AD-IQ4_XS AtomicChat и «-noPLE» — раскладка не та. Такие кванты идут на llama.cpp.
+# AtomicChat (AD-…bpw): n-gram таблица в Q4_1, а Strata берёт её только в IQ4_NL/Q4_0/Q5_0/
+# Q5_1/Q8_0/BF16/NVFP4 — проверено вживую: «per_layer_token_embd.weight is Q4_1».
+_STRATA_BAD_QUANT = re.compile(r"(?<![a-z0-9])(q2_k(?:_[sl])?|q3_k_s|iq1_s|bf16|f16)(?![a-z0-9_])|"
+                               r"[-_.]mtp\b|nople|-ad-\d+(?:\.\d+)?bpw|gyro-l", re.I)
+
+
+def strata_quant_ok(gguf_path):
+    """Примет ли Strata этот файл кванта (по имени; None/пусто — да)."""
+    return not _STRATA_BAD_QUANT.search(str(gguf_path or ""))
+
+
+def strata_needs(info, weights_gib=None):
+    """
+    Память сервера под Strata: {"vram_gib", "ram_gb", "ram_good_gb"}. Эксперты целиком лежат в
+    закреплённой RAM; n-gram таблица (host-тензоры) — на диске, а в RAM, если её хватает (так
+    быстрее промпт). На карте — плотная часть, KV первых 32k и кэш горячих экспертов на весь
+    остаток видеопамяти: больше карта — быстрее, но меньшей ей не бывает.
+    """
+    w = float(weights_gib or info.get("weights_gib") or 0)
+    moe = info.get("moe") or {}
+    experts = w * float(moe.get("expert_share") or 0.6)
+    host = w * host_share(moe)
+    dense = max(w - experts - host, 0.5)
+    return {"vram_gib": round(max(STRATA_MIN_VRAM_GIB, dense + 4.0), 1),
+            "ram_gb": int(experts * 1.1 + 10),
+            "ram_good_gb": int(experts * 1.1 + host + 14)}
+
+
+def use_strata(info):
+    """Перевести модель на Strata: движок, требования к серверу, контекст. Изменяет info."""
+    need = strata_needs(info)
+    info.update(engine=ENGINE_STRATA, vram_gib=need["vram_gib"], strata_ram_gb=need["ram_gb"],
+                strata_ram_good_gb=need["ram_good_gb"], ctx=min(info.get("ctx") or STRATA_CTX, STRATA_CTX),
+                cpu_moe=None)
+    return info
 
 GIB = 1024 ** 3
 
@@ -274,9 +357,10 @@ TOP_CODING = [
                        "оперативку, и на карте остаётся 5–6 ГиБ. UD-IQ4_XS — 87 ГиБ "
                        "весов (108 ГБ RAM), UD-Q4_K_XL — 104 ГиБ (127 ГБ RAM). То есть "
                        "модель уровня 125B поднимается на самой дешёвой карте, если в "
-                       "заказе много памяти. Расплата — генерацию считает CPU, так что "
-                       "скорость упирается в каналы памяти, а не в GPU: берите хост на "
-                       "EPYC или Xeon Scalable, подбор серверов это уже учитывает. "
+                       "заказе много памяти. Деплой ставит её на движок Strata: самые частые "
+                       "эксперты он держит в видеопамяти — замер UD-Q4_K_XL на RTX 5090: "
+                       "100–128 ток/с и ~6900 ток/с на промпте (на llama.cpp с экспертами "
+                       "в RAM было бы ~40 и ~500). "
                        "Версия v2 (с 2026-10) — по словам huihui, изменён акцент абляции и "
                        "эксперты не тронуты: лучше для кода и текста. Кванты от IQ4_XS до "
                        "Q8_0 (175 ГиБ); первая версия оставлена для сравнения.",
@@ -411,13 +495,12 @@ TOP_CODING = [
                 "title": "DeepSeek V4.1 Flash",
                 "tier": "предел возможного",
                 "base": "DeepSeek V4.1 Flash 1017, MoE 384 эксперта, база от 2026-10",
-                "why": "Самая свежая и сильная, но и самая тяжёлая: Q4_K_M — 397 ГиБ, "
-                       "FP8 — 475 ГиБ, то есть 8 карт по 80 ГБ. Альтернатива — выгрузка "
-                       "экспертов: 18.3 ГиБ VRAM, зато 468 ГБ RAM, и такой хост ещё надо "
-                       "найти. Квантов меньше Q4 полно, но для кода они бесполезны — "
-                       "IQ1/IQ2 тут не вариант.",
-                "variants": ["Adolphsson/DeepSeek-V4.1-Flash-UNCENSORED-GGUF",
-                             "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8"],
+                "why": "Самая свежая и сильная, но и самая тяжёлая: FP8 — 475 ГиБ, то есть "
+                       "8 карт по 80 ГБ. GGUF-сборки со снятыми отказами пока записаны "
+                       "форками llama.cpp, и обычный llama.cpp их не открывает — поэтому "
+                       "здесь только FP8 под vLLM. Квантов меньше Q4 полно, но для кода "
+                       "они бесполезны — IQ1/IQ2 тут не вариант.",
+                "variants": ["dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-FP8"],
             },
             {
                 "title": "DeepSeek V4 Flash 0731",
@@ -454,7 +537,10 @@ TOP_UNCENSORED = [
                 "base": "Qwen3.8-27B, плотная 27B, база от 2026-08",
                 "why": "Автор заявляет 99.7% на HarmBench — самый высокий показатель "
                        "из найденного. База та же, что у кодеров Qwen, Q4-квант "
-                       "15.8 ГиБ — влезает в одну 24-гиговую карту.",
+                       "15.8 ГиБ — влезает в одну 24-гиговую карту. В файлах есть голова "
+                       "MTP, и деплой включает угадывание токенов: замер Q8 на RTX 5090 — "
+                       "92–128 ток/с вместо 51, промпт ~3500 ток/с, контекст 86k "
+                       "(136k с KV q4_0).",
                 "variants": ["dealignai/Qwen3.8-27B-UNCENSORED-GGUF"],
             },
             {
@@ -468,8 +554,8 @@ TOP_UNCENSORED = [
                        "«Топе для кодинга». "
                        "97.6% веса — эксперты, поэтому с выгрузкой в оперативку хватает "
                        "5-6 ГиБ VRAM при 112-211 ГБ RAM: модель уровня 125B поднимается "
-                       "на одной дешёвой карте. Замерено на RTX 5090 с 39 слоями в "
-                       "оперативке — 37 ток/с на генерации. Репозиторий закрытый: один раз "
+                       "на одной дешёвой карте. Деплой ставит её на движок Strata — в разы "
+                       "быстрее llama.cpp (см. «⚡ Strata» вверху). Репозиторий закрытый: один раз "
                        "откройте его страницу на Hugging Face тем же аккаунтом, что и "
                        "HF_TOKEN, и нажмите «Agree and access repository» — доступ "
                        "выдаётся сразу. Деплой проверяет это до аренды.",
@@ -525,29 +611,6 @@ TOP_UNCENSORED = [
                        "влезает в карту на 8 ГБ. Чудес от 9B не ждите: для правок и "
                        "вопросов, не для работы со всем репозиторием.",
                 "variants": ["mradermacher/DeepSeek-V4-Pro-Qwen3.5-9B-UNCENSORED-heretic-GGUF"],
-            },
-            {
-                "title": "DeepSeek V4.1 Flash Uncensored GSQ-RCO (AtomicChat)",
-                "tier": "самая доступная DeepSeek",
-                "base": "DeepSeek V4.1 Flash 1017 (GSQ-RCO), MoE 384 эксперта, база от 2026-10",
-                "why": "DeepSeek V4.1 в сверхнизких квантах: IQ1_M 112 ГиБ, IQ2_XXS 129, "
-                       "IQ2_XS 145 — против 397 ГиБ у обычной сборки. Метод GSQ-RCO, по "
-                       "заявлению авторов, держит качество на 2 битах заметно лучше "
-                       "обычного квантования, но это всё равно 1–2 бита: для сложного "
-                       "кода берите полную сборку из «Топа для кодинга». С экспертами в "
-                       "оперативке — около 16 ГиБ VRAM и 175 ГБ RAM. Контекст до 1M.",
-                "variants": ["AtomicChat/DeepSeek-V4.1-Flash-1017-Uncensored-GSQ-RCO-GGUF"],
-            },
-            {
-                "title": "Hy4-flash Uncensored (Tencent)",
-                "tier": "новая база, только низкие кванты",
-                "base": "Hy4-flash (Tencent), MoE 220B, выпуск от 2026-11",
-                "why": "Свежая MoE-модель Tencent со снятыми отказами, контекст до 1M с "
-                       "лёгким кэшем. Есть только низкие кванты: IQ2_XXS 107 ГиБ и Q3_K "
-                       "139 ГиБ. С экспертами в оперативке — около 14 ГиБ VRAM и 170 ГБ "
-                       "RAM. Сборке неделя, у неё мало отзывов — пробуйте, если нужен "
-                       "длинный контекст подешевле.",
-                "variants": ["alesha-pro/Hy4-flash-Uncensored-GGUF"],
             },
         ],
     },
@@ -812,6 +875,60 @@ TOP_ECONOMY = [
 
 
 # Какой список отдавать UI: ключ приходит из вкладки на странице модели.
+# Самый верх обоих списков: расцензуренные сборки Qwen3.8-Flash-Next, которые деплой ставит
+# на движок Strata. Все цифры — наши замеры 2026-11-29 на арендованных серверах (5090 и 4090
+# со 126 ГБ RAM), одни и те же 7 задач на код со скрытыми тестами и агентная задача.
+STRATA_TOP = {
+    "family": "⚡ Strata — Flash-Next в 4 раза быстрее",
+    "tier": "новый движок",
+    "why": "Qwen3.8-Flash-Next (125B, 6B активных) на движке Strata: самые частые эксперты "
+           "держатся в видеопамяти, остальные — в оперативке, плюс угадывание токенов (MTP). "
+           "На тех же весах и том же сервере это в 4 раза быстрее llama.cpp на генерации и в "
+           "10–15 раз — на чтении промпта, а для агента в OpenCode именно промпт решает. "
+           "Деплой включает Strata сам; на сервере нужны RAM 64–96 ГБ, любая карта от 12 ГБ "
+           "(чем больше, тем быстрее) и драйвер с CUDA 12.9+. В карточке модели движок "
+           "можно переключить на llama.cpp.",
+    "models": [
+        {
+            "title": "Qwen3.8-Flash-Next GSQ-RCO abliterated (SC117)",
+            "tier": "рекомендуем",
+            "base": "Qwen3.8-Flash-Next, MoE 125B/6B актив., база от 2026-08",
+            "why": "Лучшее из проверенного: сборка ISTA-DASLab (GSQ-RCO, по их замерам IQ3_S "
+                   "держит качество полной модели) с вырезанными отказами. Замер, IQ3_S: RTX 5090 — "
+                   "165–204 ток/с, промпт 7000–8800 ток/с; RTX 4090 — 131–162 и 5200–6700. "
+                   "Задачи на код 7/7, агентная задача пройдена. Весит 78 ГиБ, эксперты "
+                   "занимают 47 ГиБ RAM; меньшие кванты (IQ3_XXS, IQ2_XS, Q2_0) — для серверов "
+                   "с 48–64 ГБ RAM.",
+            "variants": ["SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF"],
+        },
+        {
+            "title": "Qwen3.8-Flash-Next Uncensored (mradermacher)",
+            "tier": "рекомендуем",
+            "base": "Qwen3.8-Flash-Next, MoE 125B/6B актив., база от 2026-08",
+            "why": "Открытая копия самой залайканной расцензуренной сборки (orcarouter, у "
+                   "того репозиторий закрытый) — те же веса, без «Agree and access». Замер, "
+                   "IQ4_XS: RTX 5090 — 158–171 ток/с, промпт 4900–8000 ток/с; задачи 7/7, "
+                   "агентная пройдена, ответы короткие. Один файл 92 ГиБ, эксперты ~62 ГиБ "
+                   "RAM — нужен сервер с ~96 ГБ. Кванты Q2_K и Q3_K_S Strata не берёт — "
+                   "они пойдут на llama.cpp.",
+            "variants": ["mradermacher/Qwen3.8-Flash-Next-Uncensored-GGUF"],
+        },
+        {
+            "title": "Qwen3.8-Flash-Next abliterated v2 (huihui)",
+            "tier": "качество",
+            "base": "Qwen3.8-Flash-Next, MoE 125B/6B актив., база от 2026-08",
+            "why": "Кванты unsloth с абляцией huihui (эксперты не тронуты). UD-Q4_K_XL — "
+                   "крупнее и медленнее: 100–128 ток/с на RTX 5090, промпт ~6900 ток/с, задачи "
+                   "7/7, агентная пройдена; эксперты 72 ГиБ, нужно ~96 ГБ RAM. Квант swift-IQ3_S "
+                   "быстрее (157–220 ток/с), но на наших задачах писал код с синтаксическими "
+                   "ошибками (4/7) — его не берите.",
+            "variants": ["huihui-ai/Huihui-Qwen3.8-Flash-Next-abliterated-v2-GGUF"],
+        },
+    ],
+}
+TOP_CODING.insert(0, STRATA_TOP)
+TOP_UNCENSORED.insert(0, STRATA_TOP)
+
 TOP_LISTS = {"top": TOP_CODING, "uncensored": TOP_UNCENSORED, "eco": TOP_ECONOMY}
 DEFAULT_TOP = "uncensored"
 
@@ -940,29 +1057,66 @@ def detect_params(repo_id):
     return float(m.group(1)) if m else None
 
 
-# Какой парсер вызовов инструментов включать в vLLM. Форматы tool-call у семейств
-# разные, и универсального нет: с чужим парсером модель «вызывает» инструменты,
-# а OpenCode их не видит. hermes — безопасный запасной вариант.
-# Шаблоны намеренно узкие: «Qwen3.8-27B-…-CODER-MAX» — это дотюн обычной Qwen3.8,
-# а не линейка Qwen3-Coder, и формат вызовов у неё другой. Ошибиться здесь хуже,
-# чем не угадать: с неверным парсером вызовы инструментов молча перестают работать.
-_TOOL_PARSERS = [
-    (r"qwen3[-_.]?coder", "qwen3_coder"),
-    (r"devstral|magistral|codestral|mistral", "mistral"),
-    (r"deepseek[-_.]?v[34]", "deepseek_v3"),
-    (r"glm[-_.]?[45]", "glm45"),
-    (r"kimi", "kimi_k2"),
-    (r"llama[-_.]?3", "llama3_json"),
+# Какие парсеры включать в vLLM: (регулярка по имени репозитория, парсер вызовов
+# инструментов, парсер рассуждений или None). Срабатывает первая подходящая строка —
+# порядок важен. Форматы у семейств разные: с чужим парсером вызов инструмента уходит
+# сырым текстом в content, и OpenCode его не видит. Без парсера рассуждений <think>…
+# попадает прямо в ответ, а вызовы vLLM ищет только в content. hermes — запасной вариант.
+#
+# Сверено с chat_template.jinja моделей и рецептами vLLM (recipes.vllm.ai), ноябрь 2026:
+# * Qwen3.5 / 3.6 / 3.8 вызывают инструменты тем же XML-форматом, что Qwen3-Coder
+#   (<function=…><parameter=…>), и рассуждают — им qwen3_coder + qwen3. Дотюны наследуют
+#   шаблон базы: «Qwen3.8-27B-…-CODER-MAX» — та же Qwen3.8, тот же XML.
+# * Qwen3-Coder не рассуждает: парсер qwen3 ему вредит — он стартует «в рассуждении»
+#   и без </think> уносит весь текстовый ответ в поле reasoning.
+# * Старые Qwen3 (8B/32B/30B-A3B) — hermes-JSON + qwen3; Instruct-2507 — без рассуждений.
+# * Kimi-K2-Instruct, Devstral, Mistral-Small-3.2 — без парсера рассуждений по той же причине.
+# * gpt-oss парсер рассуждений vLLM ставит сам (openai_gptoss) — передавать не нужно.
+_PARSERS = [
+    (r"qwen3[-_.]?coder", "qwen3_coder", None),
+    # «qwen3.8-27b», «qwen3_5», «qwen35» — но не «qwen3-8b» (старая гибридная Qwen3 на 8B)
+    (r"qwen3[._]?[5-9](?![\db])", "qwen3_coder", "qwen3"),
+    (r"qwq", "hermes", "deepseek_r1"),
+    (r"qwen3.*(instruct[-_.]?2507|next.*instruct|vl.*instruct)", "hermes", None),
+    (r"qwen3", "hermes", "qwen3"),
+    (r"deepseek[-_.]?v4[-_.]?1", "deepseek_v41", "deepseek_v41"),
+    (r"deepseek[-_.]?v4", "deepseek_v4", "deepseek_v4"),
+    (r"deepseek[-_.]?v3[-_.]?2", "deepseek_v32", "deepseek_v3"),
+    (r"deepseek[-_.]?v3[-_.]?1", "deepseek_v31", "deepseek_v3"),
+    (r"deepseek[-_.]?r1", "deepseek_v3", "deepseek_r1"),
+    (r"deepseek[-_.]?v3", "deepseek_v3", None),
+    (r"glm[-_.]?(4[-_.]?[78]|5)", "glm47", "glm47"),
+    (r"glm[-_.]?4[-_.]?[56]", "glm45", "glm45"),
+    (r"kimi[-_.]?k3", "kimi_k3", "kimi_k3"),
+    (r"kimi[-_.]?k2.*instruct", "kimi_k2", None),
+    (r"kimi[-_.]?k2", "kimi_k2", "kimi_k2"),
+    (r"gpt[-_.]?oss", "openai", None),
+    (r"gemma[-_.]?4", "gemma4", "gemma4"),
+    (r"magistral|mistral[-_.]?small[-_.]?4|mistral[-_.]?medium[-_.]?3[-_.]?5|ministral.*reasoning",
+     "mistral", "mistral"),
+    (r"devstral|ministral|mistral|codestral", "mistral", None),
+    # раньше правила llama: Hermes-3-Llama-3.1 говорит форматом hermes, а не llama3_json
+    (r"hermes", "hermes", None),
+    (r"llama[-_.]?[34]", "llama3_json", None),
 ]
 DEFAULT_TOOL_PARSER = "hermes"
 
 
-def tool_parser_for(repo_id):
+def parsers_for(repo_id):
+    """(парсер вызовов инструментов, парсер рассуждений или None) для vLLM."""
     low = (repo_id or "").lower()
-    for pat, parser in _TOOL_PARSERS:
+    for pat, tool, reasoning in _PARSERS:
         if re.search(pat, low):
-            return parser
-    return DEFAULT_TOOL_PARSER
+            return tool, reasoning
+    return DEFAULT_TOOL_PARSER, None
+
+
+def tool_parser_for(repo_id):
+    return parsers_for(repo_id)[0]
+
+
+def reasoning_parser_for(repo_id):
+    return parsers_for(repo_id)[1]
 
 
 def weight_precision(repo_id):
@@ -1111,8 +1265,41 @@ def token_read_gib(weights_gib, moe=None, cpu_moe=False):
         return w, 0.0
     share = float(moe.get("expert_share") or 0)
     experts = w * share * float(moe["active"]) / float(moe["experts"])
-    shared = w * (1 - share)
+    shared = w * max(1 - share - host_share(moe), 0.0)
     return (round(shared, 3), round(experts, 3)) if cpu_moe else (round(shared + experts, 3), 0.0)
+
+
+# Контекст в режиме «эксперты в RAM». Сам llama.cpp (--fit) урезал его до нижней границы
+# подбора, чтобы оставить на карте побольше экспертов, — и OpenCode получал 32k, на которых
+# работать нельзя. Замер (Qwen3.6-35B Q8, RTX 3090): 32k — 59 ток/с, 131k — 67, 262k — 53;
+# скорость почти не зависит от контекста, а длинный контекст агенту нужен.
+MOE_CTX = 131072
+
+
+def moe_fit(info, weights_gib, ctx):
+    """Что делит карту при выгрузке экспертов: {dense, experts, extra} в ГиБ, или None."""
+    moe = info.get("moe") or {}
+    if not moe.get("experts") or not moe.get("active") or not info.get("ctx"):
+        return None
+    share = float(moe.get("expert_share") or 0)
+    vocab = int(info.get("vocab") or 0)
+    logits = vocab * UBATCH * 4 / GIB if vocab else FALLBACK_LOGITS_GIB
+    return {"dense": weights_gib * max(1 - share - host_share(moe), 0.0), "experts": weights_gib * share,
+            "extra": (info.get("kv_gib") or 0) * ctx / info["ctx"] + logits}
+
+
+def experts_on_gpu(fit, vram_gb, gpus=1):
+    """
+    Какая доля экспертов останется на картах, 0..1. llama.cpp (--fit) уводит в RAM только
+    то, что не влезло: на RTX 3090 из 30 ГиБ экспертов Qwen3.6-35B Q8 на карте осталась
+    половина, и скорость была 65 ток/с, а не 16, как при «все эксперты в RAM».
+    """
+    if not fit or not fit["experts"]:
+        return 0.0
+    gpus = max(int(gpus or 1), 1)
+    room = (vram_gb * 0.995 - gpus * (FIT_TARGET_GIB + LLAMA_GPU_BASE_GIB)
+            - (gpus - 1) * LLAMA_EXTRA_GPU_GIB - fit["dense"] - fit["extra"] * KV_REAL_MULT)
+    return max(0.0, min(1.0, room / fit["experts"]))
 
 
 def default_ctx(cfg, ctx_max, engine):
@@ -1302,6 +1489,248 @@ def moe_profile(cfg):
     }
 
 
+# ───────── настоящие размеры тензоров из заголовка GGUF ─────────
+# Доля экспертов по конфигу верна, только если весь файл квантован одинаково. Сборки
+# со смешанной точностью (GSQ, RCO, «UD») жмут экспертов сильнее, а внимание и общие
+# слои оставляют в Q8: у GLM-5.3 GSQ-RCO Q4 на карте остаётся ~16 ГиБ, а по конфигу
+# выходило 9.3 — и сервер с 16-гиговой картой падал по OOM. Поэтому для GGUF читаем
+# заголовок файла (первые мегабайты по HTTP Range) и берём размеры каждого тензора.
+_GGUF_SPLIT_CACHE = {}
+_GGUF_SCALAR = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+
+class _Short(Exception):
+    """Заголовок не поместился в прочитанный кусок — нужно читать больше."""
+
+
+class _Keys(set):
+    """Имена ключей заголовка; в .values — значения тех немногих, что нам нужны."""
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.values = {}
+        self.tensor_names = []
+
+
+# Чьи значения из заголовка читаем (остальные только пропускаем). nextn_predict_layers —
+# сколько в файле слоёв MTP (голов для спекулятивного декодирования): 0 или нет ключа —
+# их нет, и включать MTP нельзя — сервер не стартует.
+_GGUF_WANT = (b".nextn_predict_layers",)
+
+
+def _gguf_tensors(buf):
+    """Разбор заголовка GGUF: [(имя, смещение данных)], начало области данных, ключи."""
+    import struct
+    if buf[:4] != b"GGUF":
+        raise ValueError("не GGUF")
+    pos = [24]
+
+    def need(n):
+        if pos[0] + n > len(buf):
+            raise _Short()
+
+    def u32():
+        need(4)
+        v = struct.unpack_from("<I", buf, pos[0])[0]
+        pos[0] += 4
+        return v
+
+    def u64():
+        need(8)
+        v = struct.unpack_from("<Q", buf, pos[0])[0]
+        pos[0] += 8
+        return v
+
+    def string():
+        n = u64()
+        need(n)
+        s = buf[pos[0]:pos[0] + n]
+        pos[0] += n
+        return s
+
+    def skip(t):
+        if t == 8:
+            string()
+        elif t == 9:
+            et, n = u32(), u64()
+            if et in _GGUF_SCALAR:
+                need(n * _GGUF_SCALAR[et])
+                pos[0] += n * _GGUF_SCALAR[et]
+            else:
+                for _ in range(n):
+                    skip(et)
+        else:
+            need(_GGUF_SCALAR[t])
+            pos[0] += _GGUF_SCALAR[t]
+
+    import struct as _s
+    n_tensors, n_kv = _s.unpack_from("<QQ", buf, 8)
+    align = 32
+    keys = _Keys()
+    for _ in range(n_kv):
+        key = string()
+        keys.add(key.decode("utf-8", "replace"))
+        t = u32()
+        if key == b"general.alignment" and t == 4:
+            align = u32()
+        elif key.endswith(_GGUF_WANT) and t in (4, 5):
+            keys.values[key.decode("utf-8", "replace")] = u32()
+        elif key == b"general.architecture" and t == 8:
+            keys.values["general.architecture"] = string().decode("utf-8", "replace")
+        else:
+            skip(t)
+    out = []
+    for _ in range(n_tensors):
+        name = string().decode("utf-8", "replace")
+        nd = u32()
+        need(8 * nd + 12)
+        pos[0] += 8 * nd + 4
+        out.append((name, u64()))
+    keys.tensor_names = [n for n, _ in out]
+    start = (pos[0] + align - 1) // align * align
+    return out, start, keys
+
+
+def _gguf_head(repo_id, path, token=None):
+    """Заголовок шарда по HTTP Range; читаем больше, пока весь не поместится."""
+    # Один запрос на 64 МБ, но читаем его потоком и разбираем по мере поступления: заголовок
+    # шарда без словаря — десятки КБ, первого шарда со словарём — 2–10 МБ. Раньше каждая
+    # нехватка означала новый запрос с начала, и карточка модели открывалась по 10 секунд.
+    url = f"https://huggingface.co/{repo_id}/resolve/main/{urllib.parse.quote(path)}"
+    headers = {"User-Agent": "UncensoredAI/1.0", "Range": f"bytes=0-{64 * 1048576 - 1}"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    buf = bytearray()
+    want = 256 * 1024
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
+        while True:
+            chunk = r.read(want - len(buf))
+            if chunk:
+                buf += chunk
+            if len(buf) >= want or not chunk:
+                try:
+                    return _gguf_tensors(bytes(buf))
+                except _Short:
+                    if not chunk:
+                        return None
+                    want *= 2
+
+
+# Тензоры, которые llama.cpp всегда держит в оперативке (или читает с диска по mmap), а
+# не на карте. per_layer_token_embd — n-gram таблица Qwen3.8-Flash-Next (26.8 ГиБ в IQ4_NL,
+# 50.7 в Q8_0) и per-layer эмбеддинги Gemma 3n: тип LLM_TENSOR_LAYER_INPUT, буфер CPU,
+# чтение по строкам (на токен — десятки строк, килобайты). Раньше таблица считалась
+# «плотными весами на карте», и для Flash-Next на карте выходило 31 ГиБ вместо 4.4 —
+# RTX 5090 признавалась непригодной.
+_HOST_TENSOR_RE = re.compile(r"^per_layer_token_embd\b")
+
+
+def gguf_moe_split(repo_id, gguf_path, token=None):
+    """
+    Сколько байт в выбранном кванте занимают маршрутизируемые эксперты (тензоры *_exps),
+    сколько — тензоры, которые движок держит в RAM (_HOST_TENSOR_RE), и сколько всё
+    остальное, по заголовкам всех его шардов. Возвращает {"expert_share", "host_share",
+    "moe_layers", "other_gib", "expert_gib", "host_gib"} или None (не MoE / не прочитать).
+    """
+    key = (repo_id, gguf_path)
+    if key in _GGUF_SPLIT_CACHE:
+        return _GGUF_SPLIT_CACHE[key]
+    res = None
+    try:
+        base = _SHARD_RE.sub(".gguf", gguf_path)
+        parts = sorted((str(e.get("path")), int((e.get("lfs") or {}).get("size") or e.get("size") or 0),
+                        str((e.get("lfs") or {}).get("oid") or e.get("oid") or ""))
+                       for e in _tree(repo_id, token)
+                       if e.get("type") == "file" and _SHARD_RE.sub(".gguf", str(e.get("path"))) == base)
+        # Файлы не меняются, пока не сменился хеш: результат храним на диске между запусками
+        disk_key = repo_id + "/" + gguf_path + "@" + ",".join(p[2][:12] for p in parts)
+        saved = _split_disk().get(disk_key)
+        if saved and "host_share" in saved:   # записи до учёта host-тензоров пересчитываем
+            _GGUF_SPLIT_CACHE[key] = saved
+            return saved
+        # шарды читаем параллельно: у больших моделей их 10–20
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(parts) or 1)) as ex:
+            heads = list(ex.map(lambda p: _gguf_head(repo_id, p[0], token), parts))
+        experts = other = host = 0
+        layers = set()
+        for (path, fsize, _oid), head in zip(parts, heads):
+            if not head or not fsize:
+                raise ValueError("заголовок не прочитан")
+            tensors, start, _keys = head
+            order = sorted(tensors, key=lambda t: t[1])
+            for i, (name, off) in enumerate(order):
+                end = order[i + 1][1] if i + 1 < len(order) else fsize - start
+                n = max(end - off, 0)
+                if "_exps" in name:
+                    experts += n
+                    m = re.match(r"blk\.(\d+)\.", name)
+                    if m:
+                        layers.add(int(m.group(1)))
+                elif _HOST_TENSOR_RE.match(name):
+                    host += n
+                else:
+                    other += n
+        if experts and layers:
+            total = experts + other + host
+            res = {"expert_share": round(experts / total, 3),
+                   "host_share": round(host / total, 3),
+                   "moe_layers": len(layers),
+                   "expert_gib": round(experts / GIB, 1), "other_gib": round(other / GIB, 1),
+                   "host_gib": round(host / GIB, 1)}
+        if res:
+            _split_disk_put(disk_key, res)   # неудачу не запоминаем: могла быть сеть
+    except Exception:  # noqa: BLE001 — без заголовка остаётся оценка по конфигу
+        res = None
+    _GGUF_SPLIT_CACHE[key] = res
+    return res
+
+
+_SPLIT_FILE = os.path.join(tempfile.gettempdir(), "uncensoredai_gguf_split.json")
+_SPLIT_LOCK = threading.Lock()
+_SPLIT_DISK = None
+
+
+def _split_disk():
+    global _SPLIT_DISK
+    with _SPLIT_LOCK:
+        if _SPLIT_DISK is None:
+            try:
+                with open(_SPLIT_FILE, encoding="utf-8") as f:
+                    _SPLIT_DISK = json.load(f)
+            except (OSError, ValueError):
+                _SPLIT_DISK = {}
+        return _SPLIT_DISK
+
+
+def _split_disk_put(k, v):
+    d = _split_disk()
+    with _SPLIT_LOCK:
+        d[k] = v
+        try:
+            tmp = _SPLIT_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(d, f)
+            os.replace(tmp, _SPLIT_FILE)
+        except OSError:
+            pass
+
+
+def moe_for_file(moe, repo_id, gguf_path, token=None):
+    """Профиль MoE с долей экспертов, измеренной по самому файлу (если удалось)."""
+    if not moe or not gguf_path:
+        return moe
+    split = gguf_moe_split(repo_id, gguf_path, token)
+    if not split:
+        return moe
+    return {**moe, "expert_share": split["expert_share"], "moe_layers": split["moe_layers"],
+            "host_share": split.get("host_share") or 0.0, "measured": True}
+
+
+def host_share(moe):
+    """Доля файла, которую движок держит в RAM, а не на карте (n-gram таблица и т.п.)."""
+    return float((moe or {}).get("host_share") or 0.0)
+
+
 def cpu_moe_estimate(moe, weights_gib, kv_gib, vocab=0):
     """
     Во что обходится полная выгрузка экспертов: сколько останется на карте и сколько
@@ -1311,13 +1740,16 @@ def cpu_moe_estimate(moe, weights_gib, kv_gib, vocab=0):
     if not moe or not weights_gib:
         return None
     expert_gib = weights_gib * moe["expert_share"]
-    on_gpu = max(weights_gib - expert_gib, 0.2)
+    host_gib = weights_gib * host_share(moe)
+    on_gpu = max(weights_gib - expert_gib - host_gib, 0.2)
     return {
         # буфер логитов остаётся на карте даже когда все эксперты уехали в RAM,
         # поэтому vocab передаём и здесь — иначе оценка занижена вдвое
         "vram_gib": vram_estimate(round(on_gpu, 1), kv_gib, vocab),
-        # оперативка: сами эксперты + запас на загрузчик и страничный кэш
-        "ram_gb": int(expert_gib * 1.2 + 6),
+        # Оперативка: сами эксперты + запас на загрузчик и страничный кэш. Host-таблицу
+        # llama.cpp читает с диска по mmap и держит в страничном кэше сколько влезет:
+        # в RAM она желательна, но не обязательна — считаем половину
+        "ram_gb": int(expert_gib * 1.2 + 6 + host_gib * 0.5),
         "per_layer_gib": round(expert_gib / max(moe["moe_layers"], 1), 3),
         "max_layers": moe["moe_layers"],
     }
@@ -1381,6 +1813,105 @@ def vram_estimate(weights_gib, kv_gib, vocab=0):
 
 
 CTX_FLOOR = 4096        # ниже опускаться незачем: на таком контексте кодить нельзя
+
+
+# Подбор контекста llama.cpp (--fit): оставляет на каждой карте --fit-target свободным
+# (1024 MiB по умолчанию) и берёт наибольший контекст, при котором остальное влезает.
+# Коэффициенты ниже подобраны по 15 замерам на живых серверах (8 моделей: плотные, MoE,
+# гибридные, Gemma 4; карты на 16, 24 и 32 ГБ, по одной, по две и по четыре) — средняя
+# ошибка 5.5%, переоценка не больше 1%. Прежняя формула ошибалась в среднем на 47%, а на
+# четырёх картах обещала вдвое больше, чем влезало. Замеры и подбор — в истории проекта.
+FIT_TARGET_GIB = 1.0
+LLAMA_GPU_BASE_GIB = 0.2   # CUDA-контекст на каждую карту
+# Каждая следующая карта теряет ещё столько: слои раскладываются по картам целиком, и
+# остаток не влезающего слоя пропадает; плюс свои буферы вычислений. Замер: на 2× RTX 3090
+# движок оставлял свободными 1.6–2.3 ГиБ на карте при цели в 1 ГиБ.
+LLAMA_EXTRA_GPU_GIB = 1.8
+# Сколько памяти реально уходит на токен контекста против расчёта кэша по конфигу: буферы
+# внимания тоже растут с контекстом. Мерили вторым запуском с контекстом 8192 — разница
+# занятой памяти делённая на разницу контекстов: на 12–34% больше расчётного.
+KV_REAL_MULT = 1.25
+# Модели с большой размерностью голов у глобальных слоёв (Gemma 4: 512 против 256): у них
+# на токен уходит ещё на треть больше — 51.5 КБ против 41.6 КБ по расчёту на одной карте.
+KV_MIXED_HEADS_MULT = 1.3
+CTX_GRAIN = 256
+
+
+def llama_fit_ctx(info, gpu_weights_gib, vram_gb, gpus=1, host_gib=None):
+    """
+    Какой контекст подберёт llama.cpp на картах с vram_gb видеопамяти (сумма по картам).
+
+    Прежняя оценка (vram_estimate + запас 10%) годилась как «влезет ли модель», но для
+    контекста была слишком осторожной: Qwen3.8-27B Q8 на RTX 5090D по ней получала 4096,
+    а движок поднял 113664. Таблицу эмбеддингов llama.cpp держит в оперативке, а не на
+    карте, — у моделей с большим словарём это больше гигабайта.
+    """
+    ctx, kv = info.get("ctx") or 0, info.get("kv_gib") or 0
+    if not ctx or not kv or not vram_gb:
+        return ctx
+    vocab, hidden = int(info.get("vocab") or 0), int(info.get("hidden") or 0)
+    embd = 0.0
+    if vocab and hidden and not info.get("tied_embd"):
+        params_b = info.get("params_b") or 0
+        bpp = (info.get("weights_gib") or gpu_weights_gib) * GIB / (params_b * 1e9) if params_b else 1.0
+        embd = min(vocab * hidden * bpp / GIB, gpu_weights_gib * 0.2)
+    logits = vocab * UBATCH * 4 / GIB if vocab else FALLBACK_LOGITS_GIB
+    gpus = max(int(gpus or 1), 1)
+    # host_gib — часть gpu_weights_gib, которая на карту не идёт (n-gram таблица); None —
+    # посчитать по доле в файле. Кто передаёт веса уже без неё, передаёт 0
+    if host_gib is None:
+        host_gib = (info.get("weights_gib") or gpu_weights_gib) * host_share(info.get("moe"))
+    fixed = (gpu_weights_gib - embd - host_gib + gpus * LLAMA_GPU_BASE_GIB + logits
+             + (gpus - 1) * LLAMA_EXTRA_GPU_GIB)
+    budget = vram_gb * 0.995 - gpus * FIT_TARGET_GIB - fixed   # «32 ГБ» карты — это 31.8 ГиБ
+    if budget <= 0:
+        return 0
+    per_token = kv / ctx * KV_REAL_MULT * (KV_MIXED_HEADS_MULT if info.get("kv_mixed_heads") else 1.0)
+    n = int(budget / per_token) // CTX_GRAIN * CTX_GRAIN
+    return min(n, ctx)
+
+
+def moe_ctx(info, vram_gb, gpus=1, weights_gib=None):
+    """
+    Контекст в режиме «эксперты в RAM». Влезает модель на карты целиком хотя бы с 32k —
+    выгрузка не нужна, обычная оценка. Иначе контекст держим не ниже MOE_CTX (или полного,
+    если он меньше), а llama.cpp уводит в RAM столько экспертов, сколько для этого нужно.
+    Потолок — когда на картах остаётся одна общая часть модели.
+    """
+    w = weights_gib or info["weights_gib"]
+    full = llama_fit_ctx(info, w, vram_gb, gpus)
+    if full >= min(32768, info["ctx"]):
+        return full
+    fit = moe_fit(info, w, info["ctx"])
+    cap = (llama_fit_ctx(info, fit["dense"], vram_gb, gpus, host_gib=0) if fit
+           else llama_fit_ctx(info, w, vram_gb, gpus))
+    return min(info["ctx"], MOE_CTX, cap)
+
+
+def server_ctx(info, vram_gb, gpus=1, cpu_moe=False):
+    """
+    Контекст, который модель получит на сервере: {"ctx", "moe_layers"}.
+
+    Одна функция и для списка серверов в UI, и для деплоя — чтобы обещанное в карточке
+    совпадало с тем, что поставится. llama.cpp — оценка его подбора (--fit), vLLM —
+    тот контекст, который деплой передаст ему явно.
+    """
+    offload = info.get("cpu_moe") if info.get("engine") == ENGINE_LLAMACPP else None
+    gpus = max(int(gpus or 1), 1)
+    layers = (cpu_moe_layers(offload, info["vram_gib"], vram_gb, card_gib=vram_gb / gpus)
+              if cpu_moe and offload else 0)
+    gpu_weights = info["weights_gib"] - (layers * offload["per_layer_gib"] if layers else 0)
+    if info.get("engine") == ENGINE_LLAMACPP and cpu_moe and offload:
+        ctx = moe_ctx(info, vram_gb, gpus)
+    elif info.get("engine") == ENGINE_LLAMACPP:
+        ctx = llama_fit_ctx(info, gpu_weights, vram_gb, gpus)
+    else:
+        from_vram = ctx_for_vram(info["ctx"], info["kv_gib"], gpu_weights, vram_gb / 1.1,
+                                 info.get("vocab") or 0)
+        need = vram_estimate(gpu_weights, info["kv_gib"] * from_vram / info["ctx"],
+                             info.get("vocab") or 0) if info["ctx"] else 0
+        ctx = from_vram if need <= vram_gb else 0
+    return {"ctx": ctx, "moe_layers": layers}
 
 
 def ctx_for_vram(ctx, kv_gib, weights_gib, have_vram_gib, vocab=0):
@@ -1585,6 +2116,126 @@ def gguf_arch_status(arch):
     return False, near[0] if near else ""
 
 
+# Название архитектуры в метаданных GGUF бывает знакомым llama.cpp, а сама сборка — нет:
+# AtomicChat/DeepSeek-V4.1-Flash-1017-…-GSQ-RCO записана как «deepseek41», но с отдельным
+# файлом Engram и ключами, которых в llama.cpp нет («array key not found …
+# kv_source_layers»). В описании об этом сказано прямо: «… is not yet in llama.cpp», нужен
+# движок Strata. Без этой проверки деплой арендовал сервер и 25 минут качал 145 ГиБ впустую.
+_NO_LLAMACPP_RE = re.compile(
+    r"not\s+(?:yet\s+)?(?:in|supported\s+(?:by|in))\s+(?:mainline\s+|upstream\s+|stock\s+)?llama\.cpp"
+    r"|llama\.cpp\s+(?:does\s+not|doesn't|cannot|can't)\s+(?:yet\s+)?(?:run|load|support)"
+    r"|(?:does\s+not|doesn't|won't|will\s+not|cannot|can't)\s+(?:yet\s+)?(?:run|load|work)\s+"
+    r"(?:in|with|on)\s+(?:mainline\s+|upstream\s+|stock\s+)?llama\.cpp", re.I)
+# такие фразы чаще про отдельную возможность, а сама модель в llama.cpp работает
+_FEATURE_RE = re.compile(r"\b(mtp|multi-token|speculative|draft|vision|image|mmproj|audio|"
+                         r"tool|function.call|template|reasoning.parser|flash.attn)", re.I)
+_README_CACHE = {}
+
+
+# Архитектуры, которые сначала появились в форках и лишь потом — в llama.cpp, с другим
+# набором ключей. Файл, записанный форком, носит то же имя архитектуры, но llama.cpp падает
+# на первом же недостающем ключе. Ключ — тот, на котором он падает (проверено вживую).
+_REQUIRED_KEYS = {
+    "deepseek41": ["deepseek41.attention.kv_source_layers"],
+}
+_KEYS_CACHE = {}
+
+
+def gguf_missing_keys(repo_id, gguf_path, arch, token=None):
+    """Каких обязательных для llama.cpp ключей нет в заголовке файла ([] — всё на месте)."""
+    need = _REQUIRED_KEYS.get(str(arch or ""))
+    if not need or not gguf_path:
+        return []
+    key = (repo_id, gguf_path)
+    if key not in _KEYS_CACHE:
+        try:
+            head = _gguf_head(repo_id, gguf_path, token)
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            return []           # не прочитали — не судим
+        if not head:
+            return []
+        _KEYS_CACHE[key] = head[2]
+    return [k for k in need if k not in _KEYS_CACHE[key]]
+
+
+def gguf_arch(repo_id, gguf_path, token=None):
+    """
+    Архитектура из заголовка самого файла. Hugging Face читает её не у всех репозиториев: у
+    шардированных сборок huihui в его метаданных только размеры — и Strata не узнавал модель.
+    """
+    if not gguf_path:
+        return ""
+    key = (repo_id, gguf_path)
+    if key not in _KEYS_CACHE:
+        try:
+            head = _gguf_head(repo_id, gguf_path, token)
+        except Exception:  # noqa
+            return ""
+        if not head:
+            return ""
+        _KEYS_CACHE[key] = head[2]
+    return str(getattr(_KEYS_CACHE[key], "values", {}).get("general.architecture") or "")
+
+
+def gguf_mtp_layers(repo_id, gguf_path, token=None):
+    """
+    Сколько слоёв MTP в выбранном GGUF (0 — нет; None — заголовок не прочитать).
+    Ключ <arch>.nextn_predict_layers > 0 и сами тензоры blk.N.nextn.* — ровно так проверяет
+    llama.cpp. У шардированного файла тензоры последнего слоя лежат в последнем шарде,
+    поэтому там довольствуемся ключом. Конвертер умеет выбрасывать MTP (--no-mtp): тогда
+    у одного кванта головы есть, у соседнего — нет.
+    """
+    if not gguf_path:
+        return 0
+    key = (repo_id, gguf_path)
+    if key not in _KEYS_CACHE:
+        try:
+            head = _gguf_head(repo_id, gguf_path, token)
+        except Exception:  # noqa — обрыв, битый заголовок: MTP просто не включаем
+            return None
+        if not head:
+            return None
+        _KEYS_CACHE[key] = head[2]
+    keys = _KEYS_CACHE[key]
+    n = max((v for k, v in getattr(keys, "values", {}).items()
+             if k.endswith(".nextn_predict_layers")), default=0)
+    if not n:
+        return 0
+    if not _SHARD_RE.search(gguf_path) and not any(".nextn." in t for t in
+                                                   getattr(keys, "tensor_names", [])):
+        return 0
+    return int(n)
+
+
+def readme_no_llamacpp(repo_id, token=None):
+    """Фраза из описания модели о том, что llama.cpp её не запускает, или ''."""
+    if repo_id in _README_CACHE:
+        return _README_CACHE[repo_id]
+    out = ""
+    try:
+        url = f"https://huggingface.co/{repo_id}/raw/main/README.md"
+        headers = {"User-Agent": "UncensoredAI/1.0"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as r:
+            text = r.read(2 * 1048576).decode("utf-8", "replace")
+        text = re.sub(r"<[^>]+>", " ", text)
+        for m in _NO_LLAMACPP_RE.finditer(text):
+            # предложение вокруг совпадения: граница — точка с пробелом или пустая строка,
+            # а не любая точка (иначе «V4.1» и «llama.cpp» рвут фразу)
+            starts = [x.end() for x in re.finditer(r"[.!?]\s+|\n\s*\n", text[:m.start()])]
+            a = starts[-1] if starts else 0
+            e = re.search(r"[.!?](?:\s|$)", text[m.end():])
+            sent = " ".join(text[a:m.end() + (e.end() if e else 120)].split())
+            if not _FEATURE_RE.search(sent):
+                out = sent[:300]
+                break
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return ""      # сеть — не повод запрещать; и не кэшируем
+    _README_CACHE[repo_id] = out
+    return out
+
+
 def can_download(repo_id, path, token=None, timeout=20):
     """
     Пустит ли Hugging Face скачать файл с этим токеном: (True|False|None, пояснение).
@@ -1618,7 +2269,7 @@ def can_download(repo_id, path, token=None, timeout=20):
         return None, str(e)
 
 
-def model_info(ref, ctx=None, token=None):
+def model_info(ref, ctx=None, token=None, measure=True):
     """Полная карточка модели: формат, движок, размер весов, оценка нужных VRAM и диска."""
     repo_id = normalize_ref(ref)
     meta = _get(f"models/{urllib.parse.quote(repo_id)}", token)
@@ -1677,10 +2328,40 @@ def model_info(ref, ctx=None, token=None):
     # которую можно было поставить. Обещание, которого vLLM выполнить не может: ровно
     # по нему модель на 335 ГиБ уехала на сервер с 96 ГиБ VRAM и упала по OOM. Движок
     # проверял это и раньше, но только в deploy.py — то есть уже после аренды.
+    # measure=False — без чтения заголовков файла (список «для домашнего ПК»: там десятки
+    # моделей сразу, и точная доля экспертов не стоит лишних секунд на каждую)
+    if moe and chosen and engine == ENGINE_LLAMACPP and measure:
+        moe = moe_for_file(moe, repo_id, chosen["path"], token)
+        off = cpu_moe_estimate(moe, chosen["weights_gib"], kv_gib, vocab)
+        if off:
+            chosen["vram_cpu_moe_gib"], chosen["ram_gb"] = off["vram_gib"], off["ram_gb"]
+        hs = host_share(moe)
+        if hs:
+            # n-gram таблица в RAM: на карте её нет ни у одного кванта (доля у квантов
+            # одного репозитория близка — таблица лежит в одном и том же типе)
+            for o in all_options:
+                o["vram_gib"] = vram_estimate(round(o["weights_gib"] * (1 - hs), 1), kv_gib, vocab)
+                o_off = cpu_moe_estimate(moe, o["weights_gib"], kv_gib, vocab)
+                if o_off:
+                    o["vram_cpu_moe_gib"], o["ram_gb"] = o_off["vram_gib"], o_off["ram_gb"]
+            vram_gib = vram_estimate(round(weights_gib * (1 - hs), 1), kv_gib, vocab)
     offload = (cpu_moe_estimate(moe, weights_gib, kv_gib, vocab)
                if engine == ENGINE_LLAMACPP else None)
     # диск: веса + распакованный кэш загрузчика и система
     disk_gb = int(weights_gib * 1.15 + 20) if weights_gib else 60
+
+    # Архитектура: из метаданных HF, а если он её не прочитал (шардированные сборки) — из
+    # заголовка файла. Один раз и только при measure: список «для ПК» читает десятки моделей
+    arch_name = str((meta.get("gguf") or {}).get("architecture") or "")
+    if not arch_name and fmt == "gguf" and chosen and measure:
+        arch_name = gguf_arch(repo_id, chosen["path"], token)
+    no_llamacpp = ""
+    if fmt == "gguf":
+        no_llamacpp = readme_no_llamacpp(repo_id, token)
+        missing = gguf_missing_keys(repo_id, chosen["path"], arch_name, token) if chosen else []
+        if not no_llamacpp and missing:
+            no_llamacpp = (f"файл записан форком llama.cpp: в заголовке нет ключа "
+                           f"{missing[0]}, без которого llama.cpp архитектуру «{arch_name}» не открывает")
 
     return {
         "repo_id": repo_id,
@@ -1690,16 +2371,22 @@ def model_info(ref, ctx=None, token=None):
         "quantization": detect_quant_arg(own_cfg),
         "precision": weight_precision(repo_id),
         "tool_parser": tool_parser_for(repo_id),
+        "reasoning_parser": reasoning_parser_for(repo_id),
         "bpw": detect_bpw(repo_id),
         "params_b": detect_params(repo_id),
         "uncensored": bool(_UNCENSORED_RE.search(repo_id)),
         "gated": bool(meta.get("gated")),
         "gated_mode": str(meta.get("gated") or ""),   # auto — доступ сразу, manual — одобряет автор
         # архитектура из метаданных GGUF и знает ли её llama.cpp (None — не проверить)
-        "arch": str((meta.get("gguf") or {}).get("architecture") or ""),
+        "arch": arch_name,
         **dict(zip(("arch_supported", "arch_near"),
                    gguf_arch_status((meta.get("gguf") or {}).get("architecture"))
                    if fmt == "gguf" else (None, ""))),
+        # описание модели говорит, что llama.cpp её не запускает (нужен другой движок)
+        "no_llamacpp": no_llamacpp,
+        # Strata поднимает эту архитектуру — деплой возьмёт его, если не выбран llama.cpp
+        "strata": (strata_recipe(arch_name)
+                   if fmt == "gguf" and strata_quant_ok(chosen["path"] if chosen else "") else None),
         "downloads": int(meta.get("downloads") or 0),
         "likes": int(meta.get("likes") or 0),
         "updated": (meta.get("lastModified") or "")[:10],
@@ -1714,6 +2401,14 @@ def model_info(ref, ctx=None, token=None):
         "ctx_max": ctx_max,     # нативный потолок модели; None — в конфиге не нашлось
         "ctx_capped": bool(ctx_max and ctx < ctx_max),  # берём меньше, чем умеет модель
         "vocab": vocab,
+        # ширина модели и общие ли эмбеддинги со выходом: по ним считается, сколько
+        # весов llama.cpp держит в оперативке (таблица эмбеддингов), а не на карте
+        "hidden": int(cfg.get("hidden_size") or cfg.get("n_embd") or 0),
+        "tied_embd": bool(cfg.get("tie_word_embeddings")),
+        # у глобальных слоёв своя, большая размерность голов (Gemma 4: 512 против 256):
+        # буферы внимания у таких моделей растут с контекстом заметно быстрее кэша
+        "kv_mixed_heads": bool(cfg.get("global_head_dim")
+                               and cfg.get("global_head_dim") != cfg.get("head_dim")),
         # число слоёв: по нему локальный запуск считает -ngl при частичной выгрузке
         "layers": int(cfg.get("num_hidden_layers") or cfg.get("n_layer") or 0),
         "vram_gib": vram_gib,

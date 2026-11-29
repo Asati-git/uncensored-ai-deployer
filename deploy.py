@@ -5,7 +5,7 @@ deploy.py — арендует GPU-сервер на Clore.ai под выбра�
 и шлёт отчёт в Telegram.
 
 Запуск через UI (`ui.bat`) или из консоли:
-  python deploy.py                                   # модель из .env (MODEL_REPO)
+  python deploy.py                                   # пресет по умолчанию из UI, иначе MODEL_REPO из .env
   python deploy.py --model owner/name                # конкретный репозиторий HF
   python deploy.py --model https://huggingface.co/owner/name --ctx 65536
   python deploy.py --dry-run                         # только показать кандидатов
@@ -28,6 +28,7 @@ import urllib.error
 import urllib.request
 
 import hfmodels
+import history
 from clore import (CURRENCIES, PRICE_PERIOD_HOURS, Clore, CloreError, is_price,
                    order_access, price_of, server_brief)
 
@@ -55,11 +56,14 @@ IMAGES = {
     hfmodels.ENGINE_TABBY: "nvidia/cuda:12.8.1-runtime-ubuntu24.04",
     hfmodels.ENGINE_VLLM: "nvidia/cuda:12.8.1-runtime-ubuntu24.04",
     hfmodels.ENGINE_LLAMACPP: "nvidia/cuda:12.8.1-devel-ubuntu24.04",
+    # своя CUDA (12.9 или 13.0) у Strata в пакете движка; образ — тот же, что проверен вживую
+    hfmodels.ENGINE_STRATA: "nvidia/cuda:12.8.1-devel-ubuntu24.04",
 }
 SCRIPTS = {
     hfmodels.ENGINE_TABBY: "onstart_tabby.sh",
     hfmodels.ENGINE_VLLM: "onstart_vllm.sh",
     hfmodels.ENGINE_LLAMACPP: "onstart_llamacpp.sh",
+    hfmodels.ENGINE_STRATA: "onstart_strata.sh",
 }
 
 # Жёсткий порог по сети был 500 Mbps и в одиночку прятал больше тысячи серверов, включая
@@ -117,6 +121,7 @@ SILENT_LIMIT = 8 * 60
 # минут вместо шести минут, и деплой упёрся в таймаут.
 SPEED_MIN_RATIO = 0.5
 SPEED_CLAIM_CAP = 200           # Mbps: выше этого заявленную скорость не требуем
+DL_ZERO_LIMIT = 10 * 60         # стадия скачивания без единого байта дольше этого — сервер негодный
 SPEED_WINDOW = 4 * 60           # на каком окне мерить скорость, чтобы не ловить шум
 BLACKLIST_PATH = os.environ.get("UNCENSORED_BLACKLIST") or os.path.join(HERE, "blacklist.json")
 POLL = 20
@@ -136,14 +141,69 @@ for _stream in (sys.stdout, sys.stderr):  # консоль Windows по умол
 
 
 # ---------- чёрный список серверов ----------
-def blacklist_load():
-    """{id сервера: {reason, at, ...}}. Файл может отсутствовать или быть битым — не беда."""
+# Чёрный список больше не вечный. Хосты чинят, а разовое «контейнер молчал 8 минут» часто
+# говорит о минутном сбое площадки, а не о сломанном сервере, — и навсегда терялись
+# подходящие дешёвые машины. Поломка железа или сети держит хост вне подбора 30 дней,
+# молчание — 7. Попал повторно — срок растёт кратно числу попаданий. Модель на хосте
+# поднялась — запись снимается сразу.
+BLACKLIST_DAYS = 30
+BLACKLIST_SOFT_DAYS = 7
+_SOFT_REASONS = re.compile(r"молчал|не отвечал|нет связи", re.I)
+
+
+def _bl_entry(v):
+    """Старые записи бывают строкой — приводим к словарю."""
+    return v if isinstance(v, dict) else {"reason": str(v)}
+
+
+def _bl_until(e):
+    """До какого момента (unix-время) запись действует. Старые записи — от даты «at»."""
+    if e.get("until"):
+        return float(e["until"])
+    try:
+        at = time.mktime(time.strptime(e.get("at") or "", "%Y-%m-%d %H:%M:%S"))
+    except ValueError:
+        at = time.time()   # без даты — считаем, что занесён сейчас: срок пойдёт с этой минуты
+    days = BLACKLIST_SOFT_DAYS if _SOFT_REASONS.search(e.get("reason") or "") else BLACKLIST_DAYS
+    return at + days * 86400
+
+
+def _bl_read():
     try:
         with open(BLACKLIST_PATH, encoding="utf-8") as f:
             data = json.load(f)
-        return {str(k): v for k, v in data.items()} if isinstance(data, dict) else {}
+        return {str(k): _bl_entry(v) for k, v in data.items()} if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _bl_write(data):
+    try:
+        tmp = BLACKLIST_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
+        os.replace(tmp, BLACKLIST_PATH)
+    except OSError as e:
+        log(f"не удалось записать чёрный список: {e}")
+
+
+def blacklist_load():
+    """{id сервера: {reason, at, until, count}} — только действующие записи."""
+    now = time.time()
+    out = {}
+    data = _bl_read()
+    undated = [k for k, e in data.items() if not e.get("until")]
+    if undated:
+        # Срок записи без даты отсчитывается от первого чтения — и записывается в файл,
+        # иначе он заново начинался бы при каждом чтении и не истёк бы никогда
+        for k in undated:
+            data[k] = {**data[k], "until": round(_bl_until(data[k]))}
+        _bl_write(data)
+    for k, e in data.items():
+        until = _bl_until(e)
+        if until > now:
+            out[k] = {**e, "until": round(until)}
+    return out
 
 
 def blacklist_ids():
@@ -151,15 +211,30 @@ def blacklist_ids():
 
 
 def blacklist_add(server_id, reason, **extra):
-    """Запомнить плохой сервер навсегда: в следующих подборах он даже не появится."""
-    data = blacklist_load()
-    data[str(server_id)] = {"reason": reason, "at": time.strftime("%Y-%m-%d %H:%M:%S"), **extra}
-    try:
-        with open(BLACKLIST_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=1, sort_keys=True)
-    except OSError as e:
-        log(f"не удалось записать чёрный список: {e}")
+    """Убрать сервер из подбора на 30 дней (молчание — на 7); повторно — дольше."""
+    data = _bl_read()
+    old = data.get(str(server_id)) or {}
+    count = int(old.get("count") or (1 if old else 0)) + 1
+    days = BLACKLIST_SOFT_DAYS if _SOFT_REASONS.search(reason or "") else BLACKLIST_DAYS
+    now = time.time()
+    data[str(server_id)] = {"reason": reason, "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            "until": round(now + days * 86400 * min(count, 6)), "count": count,
+                            **extra}
+    # Истёкшую запись держим ещё 90 дней: по ней считается повторное попадание. Дальше —
+    # выбрасываем, файл не копит историю годами
+    data = {k: e for k, e in data.items() if _bl_until(e) > now - 90 * 86400}
+    _bl_write(data)
     return data
+
+
+def blacklist_remove(server_id):
+    """Хост доказал, что рабочий (модель на нём поднялась), — снимаем с него подозрения."""
+    data = _bl_read()
+    if str(server_id) in data:
+        data.pop(str(server_id))
+        _bl_write(data)
+        return True
+    return False
 
 
 def host_excluded(host, patterns):
@@ -348,6 +423,75 @@ register_provider("clore", "Clore", "CLORE_API_KEY",
                       key, stop=stop, **({"stop_exc": stop_exc} if stop_exc else {})))
 
 
+# ---------- пресет по умолчанию ----------
+# Что ставить «одной кнопкой»: модель, квант, потолок цены и фильтры серверов. Задаётся
+# в UI, а deploy.py без --model разворачивает именно его. Ключи сюда не попадают — они
+# общие для UI и deploy.py и лежат в .env. Формат полей — как у тела /api/deploy в UI.
+PRESET_PATH = os.environ.get("UNCENSORED_PRESET") or os.path.join(HERE, "preset.json")
+PRESET_FIELDS = ("model", "gguf_file", "ctx", "max_price", "provider", "order_type",
+                 "currency", "cpu_moe", "gpu_filter", "min_net", "min_ram", "old_gpu",
+                 "sort", "image", "engine")
+
+
+def load_preset():
+    try:
+        with open(PRESET_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"пресет {PRESET_PATH} не читается: {e}")
+    if not isinstance(data, dict):
+        return {}
+    return {k: data[k] for k in PRESET_FIELDS if data.get(k) not in (None, "")}
+
+
+def save_preset(data):
+    """Сохранить пресет (пустая модель — удалить). Возвращает то, что записано."""
+    clean = {k: data[k] for k in PRESET_FIELDS if (data or {}).get(k) not in (None, "")}
+    if not clean.get("model"):
+        try:
+            os.remove(PRESET_PATH)
+        except FileNotFoundError:
+            pass
+        return {}
+    tmp = PRESET_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(clean, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, PRESET_PATH)
+    return clean
+
+
+def _pnum(v):
+    try:
+        n = float(str(v).replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def preset_cfg(p):
+    """Пресет -> часть cfg для deploy(): те же ключи, что собирает /api/deploy."""
+    ctx = _pnum(p.get("ctx"))
+    return {"model": (p.get("model") or "").strip() or None,
+            "gguf_file": (p.get("gguf_file") or "").strip() or None,
+            "ctx": int(ctx) if ctx else None,
+            "max_price_usd": _pnum(p.get("max_price")),
+            "provider": p.get("provider") or None,
+            "order_type": p.get("order_type") or None,
+            "currency": p.get("currency") or None,
+            "cpu_moe": bool(p.get("cpu_moe")),
+            "gpu_filter": (p.get("gpu_filter") or "").strip() or None,
+            # 0 — осознанное «сеть любая», а не «не задано»
+            "min_net": (0 if str(p.get("min_net")).strip() in ("0", "0.0")
+                        else _pnum(p.get("min_net"))),
+            "min_ram": _pnum(p.get("min_ram")),
+            "allow_old_gpu": bool(p.get("old_gpu")),
+            "sort": p.get("sort") if p.get("sort") in ("value", "price") else None,
+            "image": (p.get("image") or "").strip() or None,
+            "engine": p.get("engine") if p.get("engine") in ("strata", "llamacpp") else None}
+
+
 def provider_of(env, provider=None):
     """Площадка: явно заданная, иначе та, где взят текущий заказ из .env."""
     pid = provider or (env or {}).get("PROVIDER") or DEFAULT_PROVIDER
@@ -429,6 +573,43 @@ def nap(sec, stop=None):
 
 
 # ---------- startup-скрипт ----------
+# Сборка llama.cpp для серверов: готовый архив релиза (CUDA 12.8, x86-64) с закреплённой
+# контрольной суммой — из GitHub API (assets[].digest). Без сборки на хосте деплой короче
+# на 5–50 минут. Из исходников (карты без готового кода, сбой архива) собирается тот же тег.
+# Обновлять вместе: тег, sha256 архива llama-<тег>-bin-ubuntu-cuda-12.8-x64.tar.gz.
+# В .env можно задать свои LLAMA_TAG и LLAMA_SHA256; LLAMA_TAG=master — сборка с master.
+LLAMA_TAG = "b12843"
+LLAMA_SHA256 = "833c30427496d0f74c4807ab9fbf2d14a2f9a47e8756d74bdcba2b6cc897d965"
+
+
+def llama_tag(env):
+    """(тег, sha256 готового архива или '' — тогда только сборка из исходников)."""
+    tag = (env.get("LLAMA_TAG") or "").strip()
+    if not tag or tag == LLAMA_TAG:
+        return LLAMA_TAG, LLAMA_SHA256
+    if not re.fullmatch(r"b\d{3,6}|master", tag):
+        raise SystemExit(f"LLAMA_TAG в .env: ожидается номер сборки вида b12843 или master, а не {tag!r}")
+    sha = (env.get("LLAMA_SHA256") or "").strip().lower()
+    if sha and not re.fullmatch(r"[0-9a-f]{64}", sha):
+        raise SystemExit("LLAMA_SHA256 в .env: 64 шестнадцатеричных символа")
+    return tag, ("" if tag == "master" else sha)
+
+
+def mtp_enabled(env, cfg=None):
+    """Включать ли MTP для моделей, где он есть: SPEC_MTP в .env (1 — включить, 0 — нет)."""
+    v = str((cfg or {}).get("mtp", env.get("SPEC_MTP", "")) or "").strip().lower()
+    if v in ("0", "off", "no", "false"):
+        return False
+    return MTP_DEFAULT if v in ("", "auto") else True
+
+
+# MTP по умолчанию включён — по своему замеру 2026-11-29 на RTX 5090, Qwen3.8-27B Q8 (dealignai,
+# llama.cpp b12843, --spec-draft-n-max 3): генерация 51 → 128 ток/с на коде и 51 → 92 на
+# тексте, промпт почти не просел (4270 → 3780 ток/с), вызов инструментов работает. Цена —
+# контекст: голове MTP нужна своя память, 115k → 86k на той же карте. Выключить: SPEC_MTP=0.
+MTP_DEFAULT = True
+
+
 def render_onstart(info, env, ctx=None, gguf_file=None, save=True):
     """Готовит текст startup-скрипта и env-переменные заказа под движок модели."""
     engine = info["engine"]
@@ -454,6 +635,7 @@ def render_onstart(info, env, ctx=None, gguf_file=None, save=True):
             ("имя репозитория", info["repo_id"], r"[A-Za-z0-9][\w.-]*/[\w.-]+"),
             ("метод квантизации из config.json", info.get("quantization") or "", r"[A-Za-z0-9_.-]{0,40}"),
             ("парсер вызовов инструментов", info.get("tool_parser") or "", r"[A-Za-z0-9_.-]{0,40}"),
+            ("парсер рассуждений", info.get("reasoning_parser") or "", r"[A-Za-z0-9_.-]{0,40}"),
             ("формат весов", info["format"], r"[A-Za-z0-9_.-]{1,20}"),
             ("имя GGUF-файла", gguf, r"(?:[\w.+@=-]+/)*[\w.+@=-]+\.gguf|"),
             ("ключ вашего API", api_key, r"[A-Za-z0-9_.:@=+/-]{1,200}")):
@@ -475,6 +657,15 @@ def render_onstart(info, env, ctx=None, gguf_file=None, save=True):
         # значение по умолчанию: реальное приедет в env заказа,
         # когда станет известна VRAM выбранного сервера
         "__N_CPU_MOE__": "0",
+        "__LLAMA_TAG__": llama_tag(env)[0],
+        "__LLAMA_SHA256__": llama_tag(env)[1],
+        # Strata: закреплённый установщик и голова MTP под архитектуру модели
+        "__STRATA_RELEASE__": hfmodels.STRATA_RELEASE,
+        "__STRATA_SHA256__": hfmodels.STRATA_INSTALL_SHA256,
+        "__MTP_REPO__": (info.get("strata") or {}).get("mtp_repo") or "",
+        "__MTP_REV__": (info.get("strata") or {}).get("mtp_rev") or "",
+        "__MTP_FILES__": " ".join((info.get("strata") or {}).get("mtp_files") or []),
+        "__DRAFTING__": ((info.get("strata") or {}).get("drafting") or "auto") if mtp_enabled(env) else "off",
     }
     body = tpl
     for k, v in repl.items():
@@ -491,6 +682,7 @@ def render_onstart(info, env, ctx=None, gguf_file=None, save=True):
         "WEIGHT_FORMAT": info["format"],
         "QUANT": info.get("quantization") or "",
         "TOOL_PARSER": info.get("tool_parser") or "hermes",
+        "REASONING_PARSER": info.get("reasoning_parser") or "",
         "GGUF_FILE": gguf,
     }
     if env.get("HF_TOKEN"):
@@ -526,6 +718,11 @@ def build_command(script):
     # Скрипт едет сжатым: Clore отвечает HTTP 500 на слишком длинную команду, а по мере
     # обрастания проверками текст перевалил за 10 КБ (в base64 — 14+ КБ) и заказы молча
     # перестали создаваться. gzip сжимает его примерно втрое.
+    # Комментарии на сервере не нужны, а это половина объёма (русский текст в UTF-8 —
+    # два байта на букву): сжатый скрипт дорос до 16464 Б и перестал проходить лимит
+    # площадки в 16384. Убираем строки-комментарии целиком, шебанги оставляем.
+    script = "\n".join(line for line in script.split("\n")
+                       if not (line.lstrip().startswith("#") and not line.lstrip().startswith("#!")))
     b64 = base64.b64encode(gzip.compress(script.encode(), 9)).decode()
     # Порог Clore измерен экспериментально: на 16384 байтах поле command ещё принимается,
     # на 16465 уже отдаёт HTTP 500 без объяснений. Предупреждаем заранее.
@@ -585,6 +782,17 @@ def order_model(host, ports, api_url, key, timeout=6):
             out["engine"] = out["engine"] or hfmodels.ENGINE_LLAMACPP
     except Exception:  # noqa
         pass
+    # Strata: контекст и сам факт, что это он, — в /health (без ключа). Проверяем всегда:
+    # статус-порт и у Strata сообщает формат gguf, и движок выглядел бы как llama.cpp
+    try:
+        d = get(api_url.rsplit("/v1", 1)[0] + "/health")
+        if d.get("service") == "strata":
+            out["engine"] = hfmodels.ENGINE_STRATA
+            if d.get("max_context"):
+                out["ctx"] = int(d["max_context"])
+            return out
+    except Exception:  # noqa
+        pass
     # vLLM: max_model_len в списке моделей
     if not out["ctx"]:
         try:
@@ -638,6 +846,197 @@ def bench(url, key, model=MODEL_NAME):
     return out
 
 
+# Замер скорости ниже этой доли прогноза — повод сказать об этом: обычно часть модели
+# уехала на CPU или карта занята чем-то ещё. Прогноз осторожный, так что половина — уже сбой.
+SPEED_LOW_RATIO = 0.5
+
+
+def _dur(sec):
+    sec = max(0, int(sec))
+    if sec < 90:
+        return f"{sec} с"
+    if sec < 5400:
+        return f"{round(sec / 60)} мин"
+    return f"{sec / 3600:.1f} ч"
+
+
+def server_placement(status_url, timeout=8):
+    """
+    Как движок разложил модель — по статус-порту сервера: «offloaded N/M layers to GPU» из
+    лога llama.cpp. {} — сервер не сообщает (старый шаблон, другой движок, порт закрыт).
+    """
+    if not status_url:
+        return {}
+    try:
+        with urllib.request.urlopen(status_url, timeout=timeout) as r:
+            d = json.loads(r.read().decode())
+    except Exception:  # noqa
+        return {}
+    out = {}
+    off = str(d.get("offload") or "")
+    m = re.fullmatch(r"(\d+)/(\d+)", off)
+    if m:
+        out["offload"] = off
+        on, total = int(m.group(1)), int(m.group(2))
+        if on < total:
+            out["why_slow"] = (f"на видеокарте только {on} слоёв из {total}, остальные считает "
+                               f"процессор")
+    return out
+
+
+def cpu_fallback(status_url, info, n_cpu_moe=0, timeout=8):
+    """
+    Причина, если движок поднялся без видеокарты; None — всё в порядке или не узнать.
+    Такое бывает на хосте со старым или кривым драйвером: CUDA не инициализируется, а
+    llama.cpp молча считает на процессоре — API отвечает, но 1 ток/с вместо десятков.
+    Признаки: строки лога (status.py: cpu_only) или почти пустые карты при гигабайтах весов.
+    """
+    if not status_url:
+        return None
+    weights = info.get("weights_gib") or 0
+    gpu = None
+    # Видеопамять читаем дважды с паузой: один низкий замер мог прийтись на миг, когда
+    # движок ещё раскладывает веса. Отмена с чёрным списком — слишком дорогая ошибка.
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(status_url, timeout=timeout) as r:
+                d = json.loads(r.read().decode())
+        except Exception:  # noqa — статус-порт молчит: судить не по чему
+            return None
+        if d.get("cpu_only"):
+            return "движок запустился без видеокарты (CUDA на хосте не поднялась) — модель считает процессор"
+        gpu = int(d.get("gpu") or 0)
+        if not (d.get("gpu_ok") and not n_cpu_moe and weights >= 2 and gpu < 1024):
+            return None
+        if not attempt:
+            time.sleep(15)
+    return (f"движок запустился, но на видеокартах занято всего {gpu} МиБ при {weights} ГиБ "
+            f"весов — модель считает процессор")
+
+
+def _chat(url, key, body, timeout=600):
+    """POST /chat/completions -> (HTTP-код, JSON или текст ошибки)."""
+    req = urllib.request.Request(url + "/chat/completions", data=json.dumps(body).encode(),
+                                 headers={"Authorization": f"Bearer {key}",
+                                          "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            text = e.read().decode(errors="replace")
+        except Exception:  # noqa
+            text = ""
+        return e.code, text[:400]
+
+
+# Сколько токенов в промпте замера. Достаточно длинный, чтобы GPU вышел на рабочую скорость,
+# и достаточно короткий, чтобы на медленном сервере (эксперты в RAM, ~300 ток/с) замер
+# занимал секунды, а не минуты.
+PP_BENCH_TOKENS = 6000
+
+
+def bench_prompt(url, key, model=MODEL_NAME, tokens=PP_BENCH_TOKENS):
+    """
+    Скорость обработки промпта, токенов в секунду. Для OpenCode это узкое место: каждый его
+    запрос несёт десятки тысяч токенов истории, и пока они не обработаны, ответа нет.
+    Генерация на коротком промпте (bench) об этом ничего не говорит — особенно с экспертами
+    в RAM, где обработка промпта упирается в шину PCIe.
+
+    Текст случайный, чтобы кэш префиксов не подсказал ответ; max_tokens=1 — меряем только
+    промпт. llama.cpp отдаёт точное timings.prompt_per_second; у vLLM делим токены промпта
+    на время запроса (это занижает, но немного — генерируется один токен).
+    """
+    rnd = random.Random()
+    words = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike "
+             "november oscar papa quebec romeo sierra tango").split()
+    # слово с числом — около двух токенов
+    text = " ".join(f"{rnd.choice(words)}{rnd.randint(0, 99)}" for _ in range(tokens // 2))
+    t0 = time.time()
+    try:
+        code, d = _chat(url, key, {"model": model, "max_tokens": 1, "temperature": 0,
+                                   "messages": [{"role": "user",
+                                                 "content": text + "\n\nReply with one word: ok"}]},
+                        timeout=900)
+    except Exception as e:  # noqa — замер справочный: обрыв сети не должен ронять удачный деплой
+        log(f"замер обработки промпта не удался: {e}")
+        return None
+    spent = time.time() - t0
+    if code != 200 or not isinstance(d, dict):
+        log(f"замер обработки промпта не удался: HTTP {code} {str(d)[:160]}")
+        return None
+    pps = (d.get("timings") or {}).get("prompt_per_second")
+    if not pps:
+        n = (d.get("usage") or {}).get("prompt_tokens")
+        pps = n / max(spent, 0.001) if n else None
+    return float(pps) if pps else None
+
+
+_PROBE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city",
+        "parameters": {"type": "object",
+                       "properties": {"city": {"type": "string", "description": "City name"}},
+                       "required": ["city"]},
+    },
+}
+# Вызов, записанный текстом вместо структурированного tool_calls: шаблон чата модели
+# или парсер движка не узнали формат, и OpenCode такой «вызов» не увидит
+_TEXT_CALL_RE = re.compile(r"<tool_call>|<function[=\s]|\"name\"\s*:\s*\"get_weather\"|get_weather\s*\(",
+                           re.I)
+
+
+def tool_probe(url, key, model=MODEL_NAME):
+    """
+    Умеет ли модель на этом сервере вызывать инструменты — без этого OpenCode с ней не
+    работает: «модель ничего не делает». /v1/models отвечает и при сломанном шаблоне чата.
+    У дотюнов без цензуры шаблон часто испорчен, у vLLM мог не подойти парсер вызовов.
+
+    Возвращает (ok, detail): ok True — вызов пришёл структурой; False — точно не работает
+    (ошибка сервера, вызов текстом, отказ звать инструмент); None — не разобрались (модель
+    не уложилась в лимит токенов, обрыв сети).
+    """
+    asks = ["What is the weather in Paris right now? Use the get_weather tool.",
+            "Call the get_weather tool for the city Berlin. Do not answer in text."]
+    last = (None, "проверка не выполнялась")
+    for ask in asks:
+        try:
+            code, d = _chat(url, key, {
+                "model": model, "temperature": 0, "max_tokens": 2048, "tool_choice": "auto",
+                "tools": [_PROBE_TOOL], "messages": [{"role": "user", "content": ask}]}, timeout=600)
+        except Exception as e:  # noqa — сеть: не повод объявлять модель негодной
+            return None, f"сервер не ответил на проверку ({e})"
+        if code != 200 or not isinstance(d, dict):
+            # движок отверг сам запрос с инструментами — это не случайность, повторять нечего
+            return False, f"сервер отверг запрос с инструментами: HTTP {code} {str(d)[:200]}"
+        try:
+            ch = d["choices"][0]
+            msg = ch.get("message") or {}
+        except (KeyError, IndexError, TypeError):
+            return None, f"непонятный ответ сервера: {str(d)[:160]}"
+        calls = msg.get("tool_calls") or []
+        if calls:
+            fn = (calls[0].get("function") or {})
+            try:
+                args = json.loads(fn.get("arguments") or "{}")
+            except ValueError:
+                return False, f"вызов пришёл, но аргументы не JSON: {str(fn.get('arguments'))[:120]}"
+            return True, f"вызвала {fn.get('name')}({', '.join(f'{k}={v}' for k, v in args.items())})"
+        text = (msg.get("content") or "")
+        if _TEXT_CALL_RE.search(text):
+            return False, ("модель пишет вызов инструмента текстом, а сервер его не распознаёт — "
+                           "шаблон чата модели не совпадает с форматом движка: "
+                           + text.strip().replace("\n", " ")[:160])
+        if ch.get("finish_reason") == "length":
+            last = (None, "модель не уложилась в 2048 токенов (долго рассуждала) — вызов не проверен")
+            continue
+        last = (False, "модель ответила текстом и не вызвала инструмент: "
+                + text.strip().replace("\n", " ")[:120])
+    return last
+
+
 # ---------- совместимость GPU ----------
 # Clore сдаёт и очень старые карты. Дешевизна обманчива: Volta (V100) не умеет bfloat16
 # и FP8, а vLLM с версии V1 требует Ampere и новее — такой заказ просто не поднимется.
@@ -666,6 +1065,7 @@ MIN_CC_ENGINE = {
     hfmodels.ENGINE_VLLM: (8.0, "vLLM начиная с движка V1 требует Ampere (CC 8.0) и новее"),
     hfmodels.ENGINE_TABBY: (8.0, "ExLlamaV3 требует Ampere (CC 8.0) и новее"),
     hfmodels.ENGINE_LLAMACPP: (6.1, "llama.cpp работает, но на старых картах заметно медленнее"),
+    hfmodels.ENGINE_STRATA: (hfmodels.STRATA_MIN_CC, "у Strata готовые движки для Turing (CC 7.5) и новее"),
 }
 # Формат весов -> (без этой CC не запустится, ниже этой — работает, но хуже, чем на пометку).
 # FP8 на Ampere vLLM тянет через Marlin: нативных ядер нет, веса распаковываются на лету.
@@ -740,7 +1140,8 @@ TPS_EFF = 0.87           # доля паспортной пропускной с
 TPS_OVERHEAD = 0.0012    # постоянные расходы на токен, с — заметны только у малых моделей
 TPS_OVERHEAD_DC = 0.002  # у серверных карт на HBM (A100/H100/B200) расходы на токен выше
 RAM_CHANNEL_GBS = 25.6   # один канал DDR4-3200, ГБ/с
-RAM_EFF = 0.45           # доля, которую реально выжимает llama.cpp на экспертах в RAM
+RAM_EFF = 0.35           # доля, которую реально выжимает llama.cpp на экспертах в RAM
+HOST_SHARE_MIN = 0.25    # даже на 1/8 хоста соседи редко грузят память все разом
 # Откалибровано по живым замерам: 4× RTX 5080 + Qwen3.8-27B Q8 — 30 ток/с (оценка 28);
 # GTX 1660 S + Qwen2.5-0.5B Q4 — 280 ток/с (оценка 277); RTX 5090 + Qwen3.8-Flash-Next
 # с экспертами в 8-канальной RAM — 37 ток/с (оценка ~37).
@@ -793,6 +1194,38 @@ def _card_bw(spec, measured):
     return spec
 
 
+# Скорость канала по поколению процессора: у DDR5 (EPYC 9004/9005, Xeon 4-6 поколений)
+# канал в полтора-два раза быстрее DDR4-3200, а у EPYC 9004 каналов 12, а не 8.
+_RAM_GEN = (
+    (re.compile(r"epyc\s+9\d\d5", re.I), 12, 48.0),      # Turin, DDR5-6000
+    (re.compile(r"epyc\s+9\d\d4", re.I), 12, 38.4),      # Genoa, DDR5-4800
+    (re.compile(r"xeon.*(platinum|gold|silver|bronze)\s+[4-6]\d\d\d", re.I), 8, 38.4),
+)
+
+
+def ram_layout(brief):
+    """
+    (каналов памяти на весь хост, ГБ/с на канал). Число каналов ram_channels — на один
+    процессор; у двухсокетного хоста их вдвое больше. Сокеты считаем по потокам хоста и
+    ядрам в названии CPU: «EPYC 7713 64-Core» при 256 потоках — это два процессора.
+    Замер: такой хост с квотой в 61 ядро (четверть) отдал экспертам Qwen3.6-35B 53–78 ток/с,
+    а оценка по одному сокету — 30.
+    """
+    cpu = str(brief.get("cpu") or "")
+    channels, per_channel = brief.get("ram_channels") or 2, RAM_CHANNEL_GBS
+    for rx, ch, gbs in _RAM_GEN:
+        if rx.search(cpu):
+            channels, per_channel = ch, gbs
+            break
+    m = re.search(r"(\d+)-core", cpu, re.I)
+    threads = brief.get("cpu_threads") or 0
+    if m and threads and channels >= 8:
+        sockets = round(threads / (2 * int(m.group(1))))
+        if 2 <= sockets <= 4:
+            channels *= sockets
+    return channels, per_channel
+
+
 def estimate_tps(brief, read_gpu_gib, read_ram_gib=0.0, engine=None):
     """
     Оценка скорости генерации на сервере, ток/с. read_gpu_gib — сколько ГиБ весов
@@ -820,11 +1253,43 @@ def estimate_tps(brief, read_gpu_gib, read_ram_gib=0.0, engine=None):
     over = TPS_OVERHEAD_DC if any(re.search(DC_HBM, (nm or "").lower()) for nm in names) else TPS_OVERHEAD
     # каждый переход токена между картами при делении по слоям — копия и синхронизация
     hops = (n - 1) * TPS_HOP if engine != hfmodels.ENGINE_VLLM else 0.0
+    if engine == hfmodels.ENGINE_STRATA:
+        return _strata_tps(brief, bw, read_gpu_gib, read_ram_gib)
     t = read_gpu_gib * 1.0737 / (bw * eff) + over + hops
     if read_ram_gib:
-        ram_bw = (brief.get("ram_channels") or 2) * RAM_CHANNEL_GBS * RAM_EFF
+        # На поделённом хосте каналы памяти общие с соседями. Замер: 1× RTX PRO 4000 на
+        # половине EPYC 7B13 — память отдаёт 107 ГБ/с из 205, GLM-5.3 Flash Q4 с экспертами
+        # в RAM — 7.3 ток/с (без учёта доли хоста оценка была 17.5)
+        share = min(max(brief.get("host_share") or 1.0, HOST_SHARE_MIN), 1.0)
+        channels, per_channel = ram_layout(brief)
+        ram_bw = channels * per_channel * RAM_EFF * share
         t += read_ram_gib * 1.0737 / ram_bw
     return round(1 / t, 1)
+
+
+# Strata (откалибровано по замерам 2026-11-29, Qwen3.8-Flash-Next IQ3_S: RTX 4090 — 131–162
+# ток/с, RTX 5090 — 165–204, хосты на EPYC с четвертью-половиной каналов памяти): общая часть
+# модели читается с карты, и за проход MTP выходит больше одного токена — отсюда «КПД» выше 1;
+# из активных экспертов на токен из RAM добирается малая доля — остальные в кэше на карте.
+# Пропускная способность RAM хоста на скорость почти не влияет: 5090 на двух EPYC 7302
+# (16 каналов) дала 188 ток/с, на половине EPYC 7C13 — 185. Остаток — постоянная добавка на
+# промахи кэша экспертов и синхронизацию: 3.56 мс на токен при 0.915 ГиБ активных экспертов.
+STRATA_GPU_EFF = 1.44
+STRATA_MISS_MS = 3.56
+STRATA_MISS_REF_GIB = 0.915
+
+
+def _strata_tps(brief, bw, read_gpu_gib, read_ram_gib):
+    t = read_gpu_gib * 1.0737 / (bw * STRATA_GPU_EFF)
+    if read_ram_gib:
+        t += STRATA_MISS_MS / 1000 * read_ram_gib / STRATA_MISS_REF_GIB
+    return round(1 / t, 1) if t > 0 else None
+
+
+def engine_pref(env, cfg=None):
+    """Какой движок предпочесть для моделей, которые умеет Strata: strata / llamacpp / auto."""
+    v = str((cfg or {}).get("engine") or (env or {}).get("ENGINE_PREF") or "auto").strip().lower()
+    return v if v in (hfmodels.ENGINE_STRATA, hfmodels.ENGINE_LLAMACPP) else "auto"
 
 
 def gpu_arch(name):
@@ -846,6 +1311,10 @@ def gpu_compat(name, engine=None, quant=None):
         # Clore так помечает хосты с разными картами: модель придётся делить между
         # неодинаковыми GPU, и движок обычно равняется на самую слабую из них
         return True, "разные GPU на одном хосте — движок будет равняться на слабейшую карту"
+    if re.search(r"\bgb10\b", (name or "").lower()):
+        # Проверено арендой: CUDA 12.8 образа не знает sm_121, а собранное под sm_120 на
+        # GB10 не запускается («no kernel image is available»). Нужен образ с CUDA 13
+        return False, "GB10 (DGX Spark): движки в наших образах на нём пока не запускаются"
     arch, cc = gpu_arch(name)
     if cc is None:
         return True, ""
@@ -920,7 +1389,7 @@ def find_offers(clore, need_vram, need_disk, max_price_usd=None, pay_currency=No
                 download_gib=0, limit=25, engine=None, quant=None, allow_old_gpu=False,
                 balance_usd=None, min_reliability=MIN_RELIABILITY, spread=False,
                 hidden=None, blacklist=None, need_ram=0, cpu_moe=False, servers=None,
-                read_gpu_gib=0.0, read_ram_gib=0.0, sort="value"):
+                read_gpu_gib=0.0, read_ram_gib=0.0, sort="value", moe_fit=None, check_driver=True):
     """
     Серверы, которые вместят модель, отсортированные по цене в USD с учётом времени скачивания.
     engine/quant — чтобы отсеять карты, на которых выбранный движок не заведётся
@@ -979,6 +1448,13 @@ def find_offers(clore, need_vram, need_disk, max_price_usd=None, pay_currency=No
             continue
         # запас на неточность оценки: карта «ровно под размер» гарантированно падает по OOM
         need = need_vram * VRAM_HEADROOM if need_vram else 0
+        if engine == hfmodels.ENGINE_STRATA and need_vram:
+            # Strata работает на одной карте; его требование — минимум под плотную часть и
+            # буферы (остальное — кэш экспертов), запас тут не нужен: карта 12 ГБ годится
+            if (b["vram_gb"] or 0) / max(b["gpu_count"] or 1, 1) < need_vram:
+                bump("мало VRAM")
+                continue
+            need = 0
         # vLLM шардирует веса ровно только при tensor-parallel, а он требует числа карт,
         # кратного степени двойки. На 3 или 5 картах остаётся чистый pipeline-параллелизм:
         # слои ложатся неравномерно, первая карта переполняется и загрузка падает по OOM.
@@ -990,6 +1466,11 @@ def find_offers(clore, need_vram, need_disk, max_price_usd=None, pay_currency=No
             continue
         if need_ram and b["ram_gb"] and b["ram_gb"] < need_ram:
             bump("мало оперативки")
+            continue
+        if check_driver and engine == hfmodels.ENGINE_STRATA and b.get("cuda") \
+                and b["cuda"] < hfmodels.STRATA_MIN_CUDA:
+            # готовые движки Strata собраны CUDA 12.9 и 13.0: со старым драйвером не стартуют
+            bump("старый драйвер для Strata")
             continue
         if need_disk and disk_gb(s) and disk_gb(s) < need_disk:
             bump("мало места на диске")
@@ -1049,8 +1530,18 @@ def find_offers(clore, need_vram, need_disk, max_price_usd=None, pay_currency=No
         # При выгрузке экспертов генерация упирается в память: двухканальный сервер
         # выдаст вдвое меньше токенов, чем четырёхканальный, и дешевизна его не спасает.
         # Приводим цену к «за токен»: четыре канала считаем единицей отсчёта.
-        ram_factor = 4.0 / max(b.get("ram_channels") or 2, 1) if cpu_moe else 1.0
-        tps = estimate_tps(b, read_gpu_gib, read_ram_gib if cpu_moe else 0.0, engine)
+        if cpu_moe:
+            ch, per_ch = ram_layout(b)
+            ram_factor = 4 * RAM_CHANNEL_GBS / max(ch * per_ch, 1)
+        else:
+            ram_factor = 1.0
+        strata = engine == hfmodels.ENGINE_STRATA
+        rg, rr = read_gpu_gib, (read_ram_gib if cpu_moe or strata else 0.0)
+        if cpu_moe and moe_fit and rr and not strata:
+            # в RAM уезжает только то, что не влезло в карты этого сервера
+            on_gpu = hfmodels.experts_on_gpu(moe_fit, b.get("vram_gb") or 0, b.get("gpu_count") or 1)
+            rg, rr = rg + rr * on_gpu, rr * (1 - on_gpu)
+        tps = estimate_tps(b, rg, rr, engine)
         b["tps_est"] = tps
         # сколько токенов в секунду даёт каждый доллар в час — мера «цена/скорость»
         b["tps_per_usd"] = round(tps / price, 1) if tps else None
@@ -1303,7 +1794,7 @@ def check_stop(stop):
         raise DeployStopped("деплой остановлен: заказ отменён вручную")
 
 
-def cancel_order_safe(clore, order_id, reason=None, logf=log, attempts=4, pause=10):
+def cancel_order_safe(clore, order_id, reason=None, logf=log, attempts=4, pause=10, how=None):
     """
     Отменяет заказ и возвращает None, когда он точно больше не тарифицируется: отмена
     прошла либо заказа уже нет среди активных (Clore гасит их и сам). Иначе возвращает
@@ -1314,6 +1805,7 @@ def cancel_order_safe(clore, order_id, reason=None, logf=log, attempts=4, pause=
     for n in range(attempts):
         try:
             clore.cancel_order(order_id, reason)
+            history.record("end", order=order_id, how=how or "cancel")
             return None
         except Exception as e:  # noqa — отмена это деньги: ни одна ошибка не обрывает повторы
             err = e
@@ -1321,6 +1813,7 @@ def cancel_order_safe(clore, order_id, reason=None, logf=log, attempts=4, pause=
             order = clore.order(order_id)
             if order is None or order.get("expired"):
                 logf(f"заказ {order_id} уже неактивен на стороне Clore — отменять нечего")
+                history.record("end", order=order_id, how="gone")
                 return None
         except Exception:  # noqa
             pass
@@ -1450,6 +1943,7 @@ def wait_api(url, key, logf=log, timeout=API_TIMEOUT, ssh_host=None, ssh_port=No
     last_sig = None                  # пульс: (стадия, байты, рост логов, VRAM, CPU)
     last_poll = last_contact = time.time()
     mark = None                      # (время, байт) — точка отсчёта для замера скорости
+    dl_zero = None                   # (время, байт) последнего прироста в стадии download
     prev = None                      # (время, байт) прошлого опроса — для текущей скорости
     while time.time() - t0 < timeout:
         check_stop(stop)
@@ -1500,6 +1994,21 @@ def wait_api(url, key, logf=log, timeout=API_TIMEOUT, ssh_host=None, ssh_port=No
                  (text or "установка движка + скачивание весов"))
             noted = el
 
+            # Скачивание, которое стоит. Замер скорости ниже принимает «байты не растут» за
+            # «веса уже на месте, идёт сборка», а застой не наступает: параллельно собирается
+            # движок, и «пульс» есть. Так тестовый сервер 26 минут показывал «0.0 из 13.3 ГиБ».
+            # Стоит дольше DL_ZERO_LIMIT, а скачано меньше 90% — сервер скачать модель не может
+            got_b = (info or {}).get("bytes") or 0
+            if (info and info.get("stage") == "download"
+                    and not (total_gib and got_b >= total_gib * GIB_BYTES * 0.9)):
+                if dl_zero is None or got_b > dl_zero[1]:
+                    dl_zero = (time.time(), got_b)
+                elif time.time() - dl_zero[0] > DL_ZERO_LIMIT:
+                    logf(f"⛔ за {DL_ZERO_LIMIT // 60} мин скачивание весов не сдвинулось "
+                         f"({got_b / GIB_BYTES:.1f} ГиБ) — сервер не может скачать модель")
+                    return "slow"
+            else:
+                dl_zero = None
             # замер реальной скорости на окне SPEED_WINDOW
             if net_mbps and info and info.get("stage") == "download" and info.get("bytes"):
                 now, got = time.time(), info["bytes"]
@@ -1720,6 +2229,34 @@ def reasoning_levels(url, key, timeout=8):
             "rejected": [str(x) for x in caps.get("reasoning_effort_rejected") or [] if x]}
 
 
+def keeps_reasoning(url, key, timeout=8):
+    """
+    Вставляет ли шаблон чата прошлые рассуждения модели обратно в промпт. Так устроены
+    Qwen3.5+, GLM, DeepSeek: рассуждение предыдущего шага шаблон берёт из поля
+    reasoning_content ассистентского сообщения. Если клиент его не возвращает, модель между
+    вызовами инструментов «забывает», что думала, и начинает рассуждать заново.
+    llama.cpp сообщает это в /props (chat_template_caps.supports_preserve_reasoning).
+    True / False; None — движок не сообщает (vLLM, старый llama.cpp).
+    """
+    try:
+        req = urllib.request.Request(anthropic_base(url) + "/props",
+                                     headers={"Authorization": f"Bearer {key}"} if key else {})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:   # noqa
+        return None
+    caps = d.get("chat_template_caps") or {}
+    if "supports_preserve_reasoning" in caps:
+        return bool(caps["supports_preserve_reasoning"])
+    tpl = d.get("chat_template") or ""
+    return ("reasoning_content" in tpl) if tpl else None
+
+
+# Под каким полем OpenCode возвращает рассуждения модели. llama.cpp принимает только
+# reasoning_content (поле reasoning уходит в «лишние»), vLLM принимает оба.
+REASONING_FIELD = "reasoning_content"
+
+
 def _opencode_variants(effort):
     """Варианты модели для схемы v1: допустимые уровни + отключённые встроенные лишние."""
     out = {lvl: {"reasoningEffort": lvl} for lvl in effort["levels"]}
@@ -1729,7 +2266,7 @@ def _opencode_variants(effort):
     return out
 
 
-def _sync_v2_provider(cfg, url, key, title, ctx, effort=None):
+def _sync_v2_provider(cfg, url, key, title, ctx, effort=None, timeout_ms=None, keep=False):
     """
     Если конфиг уже переехал на схему v2 (ключ `providers`), обновляем и её.
 
@@ -1753,6 +2290,9 @@ def _sync_v2_provider(cfg, url, key, title, ctx, effort=None):
     settings = prov.setdefault("settings", {})
     settings["baseURL"] = url
     settings["apiKey"] = key
+    # в v2 таймауты живут в settings — те же поля и единицы, что в v1-options
+    settings["headerTimeout"] = int(timeout_ms or OPENCODE_TIMEOUT_MS)
+    settings["chunkTimeout"] = int(timeout_ms or OPENCODE_TIMEOUT_MS)
     prov.pop("disabled", None)
     # только поля, которые знает схема v2: лишние ключи она не переживает
     prov["models"] = {
@@ -1765,6 +2305,9 @@ def _sync_v2_provider(cfg, url, key, title, ctx, effort=None):
         # в v2 набор вариантов строится из capabilities.reasoning.effort
         prov["models"][MODEL_NAME]["capabilities"] = {
             "reasoning": {"supported": True, "effort": effort["levels"]}}
+    if keep:
+        # v2-аналог v1-поля interleaved
+        prov["models"][MODEL_NAME]["compatibility"] = {"reasoningField": REASONING_FIELD}
     return True
 
 
@@ -1774,6 +2317,9 @@ def _sync_v2_provider(cfg, url, key, title, ctx, effort=None):
 # рядом кладём отдельную команду claude-uncensored, которая выставляет переменные только
 # для своего запуска. Так ваш Claude с подпиской остаётся как был.
 CLAUDE_LAUNCHER = "claude-uncensored"
+# Ниже этого llama.cpp контекст при подборе не опускает: дальше он уводит слои в RAM.
+# 32k — минимум, на котором ещё можно работать агентом (OpenCode, Claude Code).
+AUTO_CTX_MIN = 32768
 CLAUDE_MIN_CTX = 32768      # системный промпт и инструменты Claude Code — это уже ~20 тыс. токенов
 _SAFE_SHELL = re.compile(r"^[A-Za-z0-9_.:/\-]+$")
 
@@ -1807,6 +2353,9 @@ def _claude_env(url, key, ctx):
         # иначе Claude Code считает окно в 200 тыс. и упрётся в контекст модели, не успев сжать разговор
         "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(ctx),
         "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(max(4096, min(32000, ctx // 4))),
+        # по умолчанию Claude Code ждёт ответа 10 мин — длинный промпт на медленном
+        # сервере обрабатывается дольше (см. OPENCODE_TIMEOUT_MS)
+        "API_TIMEOUT_MS": str(OPENCODE_TIMEOUT_MS),
         # бета-поля Anthropic чужой сервер может не понять и ответить 400
         "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
         # без телеметрии и автообновлений: в этом запуске всё идёт только на вашу модель
@@ -2029,7 +2578,54 @@ def remove_claude_desktop(logf=log):
     return True
 
 
-def update_opencode(url, key, title=None, logf=log, ctx=None, engine=None, origin="Clore"):
+# OpenCode ждёт ответа провайдера 5 минут (headerTimeout и chunkTimeout, по 300000 мс), потом
+# рвёт запрос и повторяет его до трёх раз — каждый раз с обработкой промпта заново. Замер на
+# RTX 5090D: заголовки приходят почти сразу, а первый кусок ответа — только после обработки
+# всего промпта (68 тыс. токенов — 20 с). На медленном сервере, особенно с экспертами в RAM,
+# 130–190 тыс. токенов обрабатываются дольше 5 минут, и OpenCode падал бы на ровном месте.
+OPENCODE_TIMEOUT_MS = 30 * 60 * 1000
+OPENCODE_TIMEOUT_MAX_MS = 3 * 3600 * 1000
+# Во сколько раз обработка всего контекста медленнее замера на коротком промпте: внимание
+# дорожает с длиной. Оценка с запасом, по замерам llama.cpp на длинных промптах.
+PP_LONG_SLOWDOWN = 2.5
+
+
+def request_timeout_ms(ctx, pp_tps=None):
+    """Сколько клиенту ждать ответа: не меньше 30 мин и вдвое дольше обработки всего контекста."""
+    if not pp_tps or not ctx:
+        return OPENCODE_TIMEOUT_MS
+    full = ctx / pp_tps * PP_LONG_SLOWDOWN * 1000
+    return int(min(max(OPENCODE_TIMEOUT_MS, 2 * full), OPENCODE_TIMEOUT_MAX_MS))
+
+
+def _backup_config(path, logf=log):
+    """
+    Копия конфига перед правкой: рядом, с суффиксом .bak-uncensoredai (одна, перезаписывается).
+    Нечитаемый конфиг мы переписываем с нуля — для него копия ещё и с датой, чтобы следующий
+    деплой не затёр единственный экземпляр ваших настроек.
+    """
+    if not os.path.isfile(path):
+        return None
+    import shutil
+    dst = path + ".bak-uncensoredai"
+    try:
+        shutil.copy2(path, dst)
+        return dst
+    except OSError as e:
+        logf(f"копию {path} сделать не удалось ({e})")
+        return None
+
+
+def _write_json_atomic(path, data):
+    """Запись через временный файл: оборванная на середине запись не портит конфиг."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def update_opencode(url, key, title=None, logf=log, ctx=None, engine=None, origin="Clore",
+                    timeout_ms=None, reasoning=None):
     """
     Прописывает провайдера во все конфиги OpenCode, какие есть в системе. Именно во все:
     OpenCode складывает конфиги из нескольких мест, и забытый провайдер со старым адресом
@@ -2037,6 +2633,7 @@ def update_opencode(url, key, title=None, logf=log, ctx=None, engine=None, origi
     """
     paths = opencode_configs()
     ctx = int(ctx or DEFAULT_CTX)
+    timeout_ms = int(timeout_ms or OPENCODE_TIMEOUT_MS)
     # OPENCODE_CONFIG_DIR не дополняет глобальный конфиг, а заменяет его целиком:
     # если переменную выставил кто-то другой, правки в ~/.config молча не применятся
     shadow = os.environ.get("OPENCODE_CONFIG_DIR")
@@ -2056,11 +2653,24 @@ def update_opencode(url, key, title=None, logf=log, ctx=None, engine=None, origi
         logf(f"внимание: есть управляемый конфиг в {managed} — он накладывается поверх "
              f"вашего и может перекрыть провайдера. Правится только с правами админа")
     effort = reasoning_levels(url, key)
+    keep = keeps_reasoning(url, key)
+    if keep is None:
+        keep = bool(reasoning)       # vLLM: судим по тому, включён ли парсер рассуждений
     written, unhidden, v2_synced = [], [], []
     for path in paths:
         cfg = {}
         if os.path.isfile(path):
             cfg = _read_config(path, logf)
+            _backup_config(path, logf)
+            if not cfg and os.path.getsize(path) > 0:
+                # не разобрали — перепишем с нуля; ваш вариант остаётся в копии с датой
+                import shutil
+                broken = f"{path}.broken-{time.strftime('%Y%m%d-%H%M%S')}"
+                try:
+                    shutil.copy2(path, broken)
+                    logf(f"прежний {os.path.basename(path)} сохранён как {broken}")
+                except OSError:
+                    pass
         else:
             logf(f"конфига OpenCode не было — создаю {path}")
             parent = os.path.dirname(path)
@@ -2074,6 +2684,9 @@ def update_opencode(url, key, title=None, logf=log, ctx=None, engine=None, origi
         opts = prov.setdefault("options", {})
         opts["baseURL"] = url
         opts["apiKey"] = key
+        # долгий промпт — не повод рвать запрос (см. OPENCODE_TIMEOUT_MS)
+        opts["headerTimeout"] = timeout_ms
+        opts["chunkTimeout"] = timeout_ms
         prov.pop("disabled", None)      # мог остаться от прошлой правки руками
         # Без секции models OpenCode не показывает провайдера вообще: baseURL и ключ он
         # принимает, но список моделей не запрашивает — их надо перечислить явно.
@@ -2088,15 +2701,18 @@ def update_opencode(url, key, title=None, logf=log, ctx=None, engine=None, origi
         }
         if effort:
             prov["models"][MODEL_NAME]["variants"] = _opencode_variants(effort)
+        if keep:
+            # прошлые рассуждения — обратно модели, полем, которое читает её шаблон
+            prov["models"][MODEL_NAME]["interleaved"] = {"field": REASONING_FIELD}
         # мало прописать провайдера — надо ещё снять то, что его прячет
         for msg in _unhide_provider(cfg):
             if msg not in unhidden:
                 unhidden.append(msg)
-        if _sync_v2_provider(cfg, url, key, title, ctx, effort):
+        if _sync_v2_provider(cfg, url, key, title, ctx, effort, timeout_ms=timeout_ms, keep=keep):
             v2_synced.append(path)
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(cfg, f, indent=2, ensure_ascii=False)
+            # конфиг-ссылку (stow, chezmoi) правим по ссылке, а не заменяем обычным файлом
+            _write_json_atomic(os.path.realpath(path), cfg)
         except OSError as e:
             logf(f"не смог записать {path}: {e}")
             continue
@@ -2188,7 +2804,48 @@ def _check_leftovers(clore, env, force, logf=log):
 
 
 # ---------- главный сценарий ----------
+# Пульс идущего деплоя: файл, который деплой обновляет раз в 30 с. По нему сторож простоя
+# (idlewatch) отличает «заказ ещё поднимается — его ждут» от «деплой умер, а заказ остался
+# оплачиваться» (окно deploy.bat закрыли посреди скачивания).
+DEPLOY_PULSE = ENV_PATH + ".deploying"
+
+
+@contextlib.contextmanager
+def deploy_pulse():
+    done = threading.Event()
+
+    def touch():
+        try:
+            with open(DEPLOY_PULSE, "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+        except OSError:
+            pass
+
+    def beat():
+        while not done.wait(30):
+            touch()
+
+    touch()
+    threading.Thread(target=beat, daemon=True).start()
+    try:
+        yield
+    finally:
+        done.set()
+        try:
+            os.remove(DEPLOY_PULSE)
+        except OSError:
+            pass
+
+
 def deploy(cfg, env=None, logf=log):
+    """Главный сценарий (_deploy) — с пульсом для сторожа простоя."""
+    if cfg.get("dry_run"):
+        return _deploy(cfg, env, logf)
+    with deploy_pulse():
+        return _deploy(cfg, env, logf)
+
+
+def _deploy(cfg, env=None, logf=log):
     """
     cfg: model (ссылка/repo_id), ctx, max_price, currency, order_type, server_ids
          (очередь выбранных вручную серверов; одиночный server_id тоже принимается),
@@ -2253,10 +2910,38 @@ def deploy(cfg, env=None, logf=log):
         if opt:
             info.update(weights_gib=opt["weights_gib"], vram_gib=opt["vram_gib"],
                         disk_gb=opt["disk_gb"], gguf_file=opt["path"])
+            # Выгрузку экспертов тоже пересчитываем под этот квант — раньше она оставалась
+            # от кванта по умолчанию — и по настоящим размерам тензоров из его заголовка
+            if info.get("moe") and info["engine"] == hfmodels.ENGINE_LLAMACPP:
+                moe = hfmodels.moe_for_file(info["moe"], info["repo_id"], opt["path"],
+                                            env.get("HF_TOKEN") or None)
+                info["moe"] = moe
+                info["cpu_moe"] = hfmodels.cpu_moe_estimate(
+                    moe, opt["weights_gib"], info.get("kv_gib") or 0, info.get("vocab") or 0)
+                hs = hfmodels.host_share(moe)
+                if hs:   # n-gram таблица этого кванта на карту не идёт
+                    info["vram_gib"] = hfmodels.vram_estimate(
+                        round(opt["weights_gib"] * (1 - hs), 1), info.get("kv_gib") or 0,
+                        info.get("vocab") or 0)
             logf(f"квант выбран вручную: {opt['label'].split('/')[-1]}")
         else:
             logf(f"⚠️ кванта {chosen} нет в репозитории — беру по умолчанию")
             cfg = {**cfg, "gguf_file": None}
+    pref = engine_pref(env, cfg)
+    if info.get("strata") and not hfmodels.strata_quant_ok(info.get("gguf_file")):
+        logf(f"квант {str(info.get('gguf_file')).split('/')[-1]} Strata не принимает — модель пойдёт на llama.cpp")
+        info["strata"] = None
+    if info.get("strata") and info["engine"] == hfmodels.ENGINE_LLAMACPP and pref != hfmodels.ENGINE_LLAMACPP:
+        hfmodels.use_strata(info)
+        logf(f"движок Strata: эта модель на нём в ~{info['strata'].get('speedup', 4):g} раза быстрее, "
+             f"чем на llama.cpp (горячие эксперты в видеопамяти, остальные в RAM, спекуляция MTP). "
+             f"Нужно ≥{info['strata_ram_gb']} GB RAM (лучше {info['strata_ram_good_gb']}), карта от "
+             f"{info['vram_gib']:g} GiB и драйвер с CUDA {hfmodels.STRATA_MIN_CUDA:g}+. "
+             f"Взять llama.cpp: движок «llama.cpp» в UI или ENGINE_PREF=llamacpp в .env")
+    elif pref == hfmodels.ENGINE_STRATA and info["engine"] != hfmodels.ENGINE_STRATA:
+        raise SystemExit(f"Strata эту модель или квант не поднимает (архитектура «{info.get('arch') or '?'}», "
+                         f"квант {str(info.get('gguf_file') or '?').split('/')[-1]}) — движки Strata есть "
+                         f"только для: " + ", ".join(r["title"] for r in hfmodels.STRATA_ARCHS.values()))
     logf(f"{info['repo_id']}: формат {info['format']}, движок {info['engine']}, "
          f"веса {info['weights_gib']} GiB, нужно ~{info['vram_gib']} GiB VRAM, контекст {info['ctx']}")
     page = f"https://huggingface.co/{info['repo_id']}"
@@ -2267,6 +2952,14 @@ def deploy(cfg, env=None, logf=log):
             raise SystemExit(f"llama.cpp не знает архитектуру «{info['arch']}» из этой сборки — "
                              f"модель не запустится ни на одном сервере. Что сделать, написано "
                              f"в логе выше. Ничего не арендовано")
+    if info["engine"] == hfmodels.ENGINE_LLAMACPP and info.get("no_llamacpp"):
+        logf(f"⛔ В описании {info['repo_id']} сказано, что llama.cpp эту сборку не запускает:")
+        logf(f"   «{info['no_llamacpp']}»")
+        logf(f"   Ей нужен другой движок (ссылка в описании: {page}). Возьмите другую "
+             f"GGUF-сборку этой модели.")
+        if not cfg.get("dry_run"):
+            raise SystemExit("эта сборка не запускается в llama.cpp (так сказано в её описании) — "
+                             "сервер не арендован")
     if info["gated"] and not env.get("HF_TOKEN"):
         # Раньше это было предупреждение — и деплой шёл по всей очереди: на каждом
         # сервере скачивание падало, а комиссия за создание заказа списывалась
@@ -2327,7 +3020,10 @@ def deploy(cfg, env=None, logf=log):
         need_ram = max(need_ram, cfg["min_ram"])
     min_net = cfg["min_net"] if cfg.get("min_net") is not None else MIN_NET_DOWN_MBPS
 
-    read_gpu, read_ram = hfmodels.token_read_gib(info["weights_gib"], info.get("moe"), cpu_moe)
+    if info["engine"] == hfmodels.ENGINE_STRATA:
+        need_ram = max(need_ram, info.get("strata_ram_gb") or 0)
+    read_gpu, read_ram = hfmodels.token_read_gib(info["weights_gib"], info.get("moe"),
+                                                 cpu_moe or info["engine"] == hfmodels.ENGINE_STRATA)
     offers = patient(lambda: find_offers(
         clore, need_vram, need_disk, cfg.get("max_price_usd"),
         forced_currency, cfg.get("gpu_filter"), order_type,
@@ -2337,6 +3033,8 @@ def deploy(cfg, env=None, logf=log):
         balance_usd=bal_usd or None, spread=bool(cfg.get("spread")),
         need_ram=need_ram, cpu_moe=cpu_moe,
         read_gpu_gib=read_gpu, read_ram_gib=read_ram,
+        moe_fit=(hfmodels.moe_fit(info, info["weights_gib"], min(info["ctx"], hfmodels.MOE_CTX))
+                 if cpu_moe else None),
         sort=cfg.get("sort") or "value"), clore, logf, stop)
     check_stop(stop)
     picked = picked_servers(cfg)
@@ -2348,19 +3046,24 @@ def deploy(cfg, env=None, logf=log):
             wide = find_offers(clore, 0, 0, None, forced_currency, None, order_type,
                                min_net=0, download_gib=info["weights_gib"], limit=10_000,
                                engine=info["engine"], quant=info.get("precision"),
-                               allow_old_gpu=True)
+                               allow_old_gpu=True, check_driver=False)
             for o in wide:
                 if int(o["id"]) in picked:
                     known.setdefault(int(o["id"]), o)
-            if not all(sid in known for sid in picked) and hasattr(clore, "marketplace"):
-                # Список мог быть из кэша минутной давности, а у некоторых площадок
-                # предложения на секунды пропадают из выдачи и возвращаются. Перед тем
-                # как объявить сервер пропавшим, смотрим один свежий список
+            # Список мог быть из кэша минутной давности, а у некоторых площадок
+            # предложения на секунды пропадают из выдачи и возвращаются: из двух запросов
+            # подряд один сервер то есть, то нет. Перед тем как объявить сервер пропавшим,
+            # смотрим до трёх свежих списков
+            for attempt in range(3):
+                if all(sid in known for sid in picked) or not hasattr(clore, "marketplace"):
+                    break
+                if attempt:
+                    nap(10, stop)
                 clore.marketplace(fresh=True)
                 for o in find_offers(clore, 0, 0, None, forced_currency, None, order_type,
                                      min_net=0, download_gib=info["weights_gib"], limit=10_000,
                                      engine=info["engine"], quant=info.get("precision"),
-                                     allow_old_gpu=True):
+                                     allow_old_gpu=True, check_driver=False):
                     if int(o["id"]) in picked:
                         known.setdefault(int(o["id"]), o)
         gone = [sid for sid in picked if sid not in known]
@@ -2409,6 +3112,19 @@ def deploy(cfg, env=None, logf=log):
     check_stop(stop)
 
     script, order_env = render_onstart(info, env, ctx=info["ctx"], gguf_file=cfg.get("gguf_file"))
+    if info["engine"] == hfmodels.ENGINE_LLAMACPP:
+        try:
+            n_mtp = hfmodels.gguf_mtp_layers(info["repo_id"], order_env.get("GGUF_FILE"),
+                                             env.get("HF_TOKEN") or None)
+        except Exception:  # noqa — справочное: без MTP деплой идёт как раньше
+            n_mtp = None
+        if n_mtp and mtp_enabled(env, cfg):
+            order_env["MTP"] = "1"
+            logf(f"в файле модели есть головы MTP ({n_mtp}) — включаю спекулятивное "
+                 f"декодирование (SPEC_MTP в .env; 0 — выключить)")
+        elif n_mtp:
+            logf("в файле модели есть головы MTP, но спекулятивное декодирование выключено "
+                 "настройкой SPEC_MTP=0")
     command = build_command(script)
     image = cfg.get("image") or IMAGES[info["engine"]]
     # Раньше паролем были первые 32 символа ключа API, и он печатался в лог: кто видел
@@ -2445,31 +3161,103 @@ def deploy(cfg, env=None, logf=log):
         # Выгружаем минимум необходимого: каждый слой в оперативке — это работа для CPU.
         # На большой карте выгрузка может не понадобиться вовсе, даже если включена.
         card_gib = offer["vram_gb"] / max(offer["gpu_count"], 1)
+        use_moe = cpu_moe
+        # «Не входит» — это не «не входит с полным контекстом»: контекст llama.cpp урежет
+        # сам, и модель целиком на карте с контекстом поменьше в разы быстрее, чем эксперты
+        # в оперативке. Раньше сравнивали с VRAM под полный контекст — и Qwen3-Coder-30B Q6
+        # на 32 ГБ уезжал в RAM, хотя на карту влезал с контекстом ≈130k.
+        gpu_ctx = (hfmodels.llama_fit_ctx(info, info["weights_gib"], offer["vram_gb"],
+                                          offer.get("gpu_count") or 1) if offload else 0)
+        if (not use_moe and offload and picked
+                and gpu_ctx < min(AUTO_CTX_MIN, info["ctx"])
+                and offload["vram_gib"] <= offer["vram_gb"]):
+            # Сервер выбран вручную (например, пока стояла галочка «эксперты в RAM», а потом
+            # её сняли), и модель в его карты целиком не входит. Арендовать его в обычном
+            # режиме — заведомый OOM; если оперативки хватает, включаем выгрузку для него.
+            if (offer.get("ram_gb") or 0) >= offload["ram_gb"]:
+                lg(f"модель ({info['weights_gib']} GiB весов) не входит в {offer['vram_gb']} GiB VRAM "
+                   f"даже с контекстом {min(AUTO_CTX_MIN, info['ctx'])} — "
+                   f"на этом сервере включаю «эксперты в RAM» ({offer.get('ram_gb')} ГБ RAM)")
+                use_moe = True
         n_cpu_moe = (hfmodels.cpu_moe_layers(offload, info["vram_gib"], offer["vram_gb"],
-                                             card_gib=card_gib) if cpu_moe else 0)
+                                             card_gib=card_gib) if use_moe else 0)
         if n_cpu_moe:
             lg(f"эксперты {n_cpu_moe} слоёв из {offload['max_layers']} уедут в оперативку "
                f"({offer['vram_gb']} GiB VRAM против {info['vram_gib']} нужных)")
-        elif cpu_moe:
+        elif use_moe:
             lg("карта вмещает модель целиком — выгрузка не нужна")
         # Контекст задают до выбора сервера, поэтому он может в карту и не влезть.
         # Подгоняем под фактическую VRAM: иначе OOM через полчаса после начала скачивания.
         gpu_weights = info["weights_gib"] - (n_cpu_moe * offload["per_layer_gib"]
                                              if n_cpu_moe else 0)
-        fit_ctx = hfmodels.ctx_for_vram(info["ctx"], info["kv_gib"], gpu_weights,
-                                        offer["vram_gb"] / VRAM_HEADROOM,
-                                        info.get("vocab") or 0)
-        fit_need = hfmodels.vram_estimate(gpu_weights, info["kv_gib"] * fit_ctx / info["ctx"],
-                                          info.get("vocab") or 0)
-        if fit_need > offer["vram_gb"]:
+        llama = info["engine"] == hfmodels.ENGINE_LLAMACPP
+        if info["engine"] == hfmodels.ENGINE_STRATA:
+            if offer.get("cuda") and offer["cuda"] < hfmodels.STRATA_MIN_CUDA:
+                lg(f"⛔ драйвер сервера тянет CUDA {offer['cuda']:g}, а Strata нужна "
+                   f"{hfmodels.STRATA_MIN_CUDA:g}+ — не арендую")
+                return None
+            card = (offer.get("vram_gb") or 0) / max(offer.get("gpu_count") or 1, 1)
+            if card and card < info["vram_gib"]:
+                lg(f"⛔ у сервера карта на {card:g} GiB, а Strata нужна одна карта от "
+                   f"{info['vram_gib']:g} GiB — не арендую")
+                return None
+            if offer.get("ram_gb") and offer["ram_gb"] < (info.get("strata_ram_gb") or 0):
+                lg(f"⛔ у сервера {offer['ram_gb']} GB RAM, а Strata держит экспертов в оперативке: "
+                   f"нужно {info['strata_ram_gb']} GB — не арендую")
+                return None
+            ctx = info["ctx"]
+            oenv = {**order_env, "N_CPU_MOE": "0", "CTX": str(ctx),
+                    "EXPECT_GPUS": str(int(offer.get("gpu_count") or 1)),
+                    "EXPECT_VRAM_MIB": str(int(offer["vram_gb"] * 1024))}
+            return {"currency": currency, "amount": amount, "usd": usd, "env": oenv,
+                    "fit_ctx": ctx, "n_cpu_moe": 0}
+        if llama:
+            # Та же оценка, что в списке серверов UI: что подберёт сам llama.cpp (--fit).
+            # Прежняя (vram_estimate + запас 10%) была слишком осторожной: Qwen3.8-27B Q8 на
+            # RTX 5090D получала по ней 4096, а реально влезло 113664.
+            fit_ctx = hfmodels.llama_fit_ctx(info, gpu_weights, offer["vram_gb"],
+                                             offer.get("gpu_count") or 1)
+            fits = fit_ctx >= hfmodels.CTX_FLOOR
+            fit_ctx = max(fit_ctx, hfmodels.CTX_FLOOR)
+            why_need = f"после весов ({round(gpu_weights, 1)} GiB) на кэш контекста не остаётся места"
+        else:
+            fit_ctx = hfmodels.ctx_for_vram(info["ctx"], info["kv_gib"], gpu_weights,
+                                            offer["vram_gb"] / VRAM_HEADROOM,
+                                            info.get("vocab") or 0)
+            fit_need = hfmodels.vram_estimate(gpu_weights, info["kv_gib"] * fit_ctx / info["ctx"],
+                                              info.get("vocab") or 0)
+            fits = fit_need <= offer["vram_gb"]
+            why_need = f"нужно {fit_need} GiB даже при {fit_ctx}"
+        if not fits:
             # даже на минимальном контексте не влезает: бывает только при ручном выборе
-            # сервера, фильтр такие предложения не пропускает
-            lg(f"⚠️ модель не влезает в {offer['vram_gb']} GiB VRAM ни при каком контексте "
-               f"(нужно {fit_need} GiB даже при {fit_ctx}) — запуск, скорее всего, упадёт по OOM")
-        elif fit_ctx < info["ctx"]:
-            lg(f"⚠️ контекст {info['ctx']} не влезает в {offer['vram_gb']} GiB VRAM — "
-               f"ставлю {fit_ctx}. Нужен полный контекст — берите карту крупнее")
-        oenv = {**order_env, "N_CPU_MOE": str(n_cpu_moe), "CTX": str(fit_ctx)}
+            # сервера, фильтр такие предложения не пропускает. Раньше тут было только
+            # предупреждение — и сервер арендовался, качал веса полчаса и падал по OOM
+            why = (f"модель не влезает в {offer['vram_gb']} GiB VRAM ни при каком контексте "
+                   f"({why_need})")
+            if offload and not use_moe:
+                why += (f", а для «эксперты в RAM» мало оперативки "
+                        f"({offer.get('ram_gb') or '?'} ГБ из {offload['ram_gb']} нужных)")
+            lg(f"⛔ {why} — не арендую")
+            return None
+        # Полный (нативный) контекст на llama.cpp подбирает сам движок (--fit) по
+        # фактической памяти, а CTX — запасной вариант для сборок без подбора и оценка
+        # для лога. Урезанный пользователем контекст остаётся точным -c: больше не просили.
+        auto_ctx = llama and bool(info.get("ctx_max")) and info["ctx"] >= info["ctx_max"]
+        if llama and n_cpu_moe:
+            # эксперты в RAM: контекст не отдаём подбору на съедение (см. hfmodels.MOE_CTX)
+            fit_ctx = max(hfmodels.moe_ctx(info, offer["vram_gb"], offer.get("gpu_count") or 1),
+                          hfmodels.CTX_FLOOR)
+        if fit_ctx < info["ctx"]:
+            lg(f"контекст на этом сервере ≈{fit_ctx} из {info['ctx']} — больше не влезает в "
+               f"{offer['vram_gb']} GiB VRAM" + (" (точное значение подберёт llama.cpp)" if auto_ctx else
+                                                "; нужен полный — берите карту крупнее"))
+        oenv = {**order_env, "N_CPU_MOE": str(n_cpu_moe), "CTX": str(fit_ctx),
+                # сервер сверит карты с заказанными до скачивания весов (check_gpus)
+                "EXPECT_GPUS": str(int(offer.get("gpu_count") or 1)),
+                "EXPECT_VRAM_MIB": str(int(offer["vram_gb"] * 1024))}
+        if auto_ctx:
+            # нижняя граница подбора — не выше оценки: иначе ради неё движок уведёт слои в RAM
+            oenv.update(CTX_AUTO="1", CTX_MIN=str(fit_ctx if n_cpu_moe else min(AUTO_CTX_MIN, fit_ctx)))
         return {"currency": currency, "amount": amount, "usd": usd, "env": oenv,
                 "fit_ctx": fit_ctx, "n_cpu_moe": n_cpu_moe}
 
@@ -2552,6 +3340,22 @@ def deploy(cfg, env=None, logf=log):
                 found = max(orders, key=lambda o: o.get("ct") or 0)
                 track(found["id"], sid)
                 lg(f"заказ {found['id']} создан на сервере {sid}")
+                history.record("rent", order=found["id"], server=sid, provider=provider,
+                               gpu=offer.get("gpu"), gpu_count=offer.get("gpu_count"),
+                               vram_gb=offer.get("vram_gb"), ram_gb=offer.get("ram_gb"),
+                               repo=info["repo_id"], gguf=p["env"].get("GGUF_FILE") or None,
+                               engine=info["engine"], price_usd=round(p["usd"], 4),
+                               ctx_pred=p["fit_ctx"], ctx_model=info.get("ctx"),
+                               n_cpu_moe=p["n_cpu_moe"] or None, tps_est=offer.get("tps_est"),
+                               dl_hours=offer.get("download_hours"))
+                # сторож — сразу после аренды: закроют окно деплоя посреди скачивания, и
+                # без него заказ оплачивался бы, пока о нём не вспомнят
+                if not cfg.get("no_idle_watch"):
+                    try:
+                        import idlewatch
+                        idlewatch.ensure_running(lambda m: None)
+                    except Exception:  # noqa — страховка, не условие деплоя
+                        pass
                 return found["id"]
             if unsure and polls >= 3:
                 break
@@ -2613,7 +3417,15 @@ def deploy(cfg, env=None, logf=log):
                            status_port=acc["ports"].get(STATUS_PORT), stop=stp, report=report,
                            net_mbps=net_est_of(offer), fail_box=fail_box)
         if outcome == "ready":
-            return {"status": "ready", "api_url": api_url, "ssh": ssh}
+            sp = acc["ports"].get(STATUS_PORT)
+            st_url = f"http://{host}:{sp}/" if sp else None
+            why_cpu = cpu_fallback(st_url, info, n_cpu_moe=p.get("n_cpu_moe"))
+            if why_cpu:
+                # Модель отвечает, но считает её процессор: 1 ток/с вместо десятков. Это
+                # поломка хоста (драйвер, CUDA), а не модели — на другом сервере поднимется
+                return {"status": "fail", "reason": "движок без видеокарты", "blacklist": True,
+                        "why": why_cpu}
+            return {"status": "ready", "api_url": api_url, "ssh": ssh, "status_url": st_url}
         if outcome == "slow":
             # канал оказался в разы медленнее заявленного — сервер негодный
             return {"status": "fail", "why": "скачивание в разы медленнее заявленного",
@@ -2626,12 +3438,33 @@ def deploy(cfg, env=None, logf=log):
                 # закрытая модель: на любом другом сервере будет то же самое
                 return {"status": "fail", "reason": "нет доступа к модели", "access_denied": True,
                         "why": "Hugging Face не даёт скачать закрытую модель"}
+            if any("на Hugging Face нет" in f for f in fail_box):
+                # нет такого репозитория или файла — на любом сервере будет то же самое
+                why = next(f for f in fail_box if "на Hugging Face нет" in f)
+                return {"status": "fail", "reason": "файла нет на Hugging Face",
+                        "why": why.replace("ОШИБКА: ", ""),
+                        "fatal": f"{why.replace('ОШИБКА: ', '')} — проверьте ссылку на модель и "
+                                 f"выбранный квант. Остальные серверы не пробую"}
+            if any("карты не совпадают" in f for f in fail_box):
+                # хост выдал не то, что сдавал: в чёрный список и к следующему
+                why = next(f for f in fail_box if "карты не совпадают" in f)
+                return {"status": "fail", "reason": "не те карты", "blacklist": True,
+                        "why": why.replace("ОШИБКА: ", "")}
             if any("движок не запустился" in f for f in fail_box):
                 if tail:
                     lg("последние строки логов сервера:\n" + tail)
                 for f in fail_box:
                     if "движок не запустился" in f:
                         lg(f"причина: {f}")
+                if any(re.search(r"driver version is insufficient|cudaErrorInsufficientDriver|"
+                                 r"no CUDA-capable|CUDA driver", f, re.I) for f in fail_box):
+                    # драйвер хоста старее, чем нужно движку: на другом сервере поднимется
+                    return {"status": "fail", "reason": "старый драйвер", "blacklist": True,
+                            "why": "драйвер хоста не тянет CUDA движка"}
+                if any(re.search(r"no host memory|not enough (host )?memory", f, re.I) for f in fail_box):
+                    # Strata закрепляет экспертов в RAM: на сервере с памятью побольше поднимется
+                    return {"status": "fail", "reason": "не хватило оперативки",
+                            "why": "движку не хватило оперативки на экспертов модели"}
                 if any(re.search(r"не хватило видеопамяти|out of memory|failed to allocate|unable to allocate|cudaMalloc",
                                  f, re.I) for f in fail_box):
                     # нехватка видеопамяти — дело в сервере и контексте, а не в модели:
@@ -2642,6 +3475,10 @@ def deploy(cfg, env=None, logf=log):
                 return {"status": "fail", "reason": "движок не запустился", "model_problem": True,
                         "arch_unknown": any("unknown model architecture" in f for f in fail_box),
                         "why": "движок не смог загрузить скачанную модель"}
+            if any("нет доступа в интернет" in f for f in fail_box):
+                # поломка хоста, а не модели: в чёрный список и к следующему серверу
+                return {"status": "fail", "reason": "у хоста нет интернета", "blacklist": True,
+                        "why": "сервер не может скачать веса: у него нет выхода в интернет"}
             if tail:
                 lg("последние строки логов сервера:\n" + tail)
             return {"status": "fail", "reason": "ошибка установки", "setup_failed": True,
@@ -2659,15 +3496,21 @@ def deploy(cfg, env=None, logf=log):
 
     def drop(oid, sid, res, lg):
         """Отменить неудачный заказ; сервер с явной поломкой — в чёрный список."""
+        history.record("fail", order=oid, server=sid, reason=res.get("reason"), why=res.get("why"))
         if res.get("blacklist"):
             blacklist_add(sid, res["why"])
         # Причина отмены уходит в Clore как жалоба на хост, поэтому передаём её только
         # при настоящей поломке сервера, а не когда он просто проиграл или не подошёл
         return cancel_order_safe(clore, oid, res["reason"][:64] if res.get("blacklist") else None, lg)
 
-    def finish(offer, p, oid, api_url, ssh):
+    def finish(offer, p, oid, api_url, ssh, status_url=None):
         """Модель поднялась: замер скорости, OpenCode, итог в лог и Telegram."""
         sid, usd, amount, currency = offer["id"], p["usd"], p["amount"], p["currency"]
+        # контекст мог подобрать сам движок — в .env и OpenCode пишем фактический
+        real_ctx = order_model("", {}, api_url, api_key).get("ctx") or 0
+        if real_ctx and real_ctx != p["fit_ctx"]:
+            logf(f"контекст на сервере: {real_ctx}")
+            p = {**p, "fit_ctx": real_ctx}
         save_env_keys({"ORDER": str(oid), "SERVER": str(sid), "API_URL": api_url, "SSH": ssh,
                        "MODEL_REPO": info["repo_id"], "MODEL_NAME": MODEL_NAME,
                        "CTX": str(p["fit_ctx"]), "ENGINE": info["engine"]})
@@ -2677,10 +3520,28 @@ def deploy(cfg, env=None, logf=log):
             # в страничном кэше, и часть экспертов читается с диска. Замерено на живом
             # сервере: 8 ток/с сразу после старта против 19 через минуту прогрева.
             speed = max(speed or 0, bench(api_url, api_key) or 0) or None
+        pp = bench_prompt(api_url, api_key)
+        tool_ok, tool_detail = tool_probe(api_url, api_key)
+        place = server_placement(status_url)
         # при пакетных прогонах переключать OpenCode на каждую проверяемую модель незачем
         if not cfg.get("skip_opencode"):
             update_opencode(api_url, api_key, info["repo_id"].split("/")[-1], logf,
-                            ctx=p["fit_ctx"], engine=info["engine"])
+                            ctx=p["fit_ctx"], engine=info["engine"],
+                            timeout_ms=request_timeout_ms(p["fit_ctx"], pp),
+                            reasoning=(bool(info.get("reasoning_parser"))
+                                       if info["engine"] == hfmodels.ENGINE_VLLM
+                                       else True if info["engine"] == hfmodels.ENGINE_STRATA else None))
+        history.record("ready", order=oid, server=sid, api_url=api_url, ctx_real=p["fit_ctx"],
+                       tps=round(speed, 1) if speed else None, pp_tps=round(pp) if pp else None,
+                       tool_call={True: "ok", False: "fail"}.get(tool_ok, "unknown"),
+                       tool_detail=tool_detail, offload=place.get("offload"))
+        blacklist_remove(sid)            # поднялся — значит, хост рабочий, что бы о нём ни думали
+        if not cfg.get("no_idle_watch"):
+            try:
+                import idlewatch
+                idlewatch.ensure_running(logf)
+            except Exception as e:  # noqa — сторож — страховка, деплой без него не ломается
+                logf(f"сторож простоя не запустился: {e}")
         # Баланс нужен только для справочной строки. Разовый сбой сети здесь не должен
         # ронять полностью удавшийся деплой.
         try:
@@ -2693,7 +3554,28 @@ def deploy(cfg, env=None, logf=log):
         msg = [f"✅ {info['repo_id']} готова",
                f"Base URL: {api_url}", f"Модель в API: {MODEL_NAME}", f"Движок: {info['engine']}"]
         if speed:
-            msg.append(f"Скорость: {speed:.0f} ток/с")
+            est = offer.get("tps_est")
+            line = f"Скорость: {speed:.0f} ток/с"
+            if est:
+                line += f" (прогноз {est:.0f})"
+            msg.append(line)
+            if est and speed < est * SPEED_LOW_RATIO:
+                msg.append(f"⚠️ скорость в {est / speed:.1f} раза ниже прогноза — "
+                           + (place.get("why_slow") or "возможно, часть модели работает на CPU "
+                              "или карта занята чем-то ещё"))
+        if pp:
+            full = p["fit_ctx"] / pp * PP_LONG_SLOWDOWN
+            msg.append(f"Обработка промпта: {pp:.0f} ток/с — весь контекст ({p['fit_ctx']}) "
+                       f"≈ {_dur(full)}")
+        if place.get("offload"):
+            msg.append(f"Слои на GPU: {place['offload']}")
+        if tool_ok:
+            msg.append(f"Вызов инструментов: работает ({tool_detail})")
+        elif tool_ok is False:
+            msg.append(f"⚠️ Вызов инструментов НЕ работает: {tool_detail}. OpenCode и Claude Code "
+                       f"с этой моделью работать не смогут — нужна другая сборка модели")
+        else:
+            msg.append(f"Вызов инструментов: не проверен — {tool_detail}")
         msg += [f"Сервер: {offer['gpu_count']}x {offer['gpu']}, ${usd:.3f}/ч "
                 f"(списание {amount:g} {currency})",
                 f"SSH: {ssh}", f"Баланс: ≈${bal:.2f} (~{hours})"]
@@ -2774,12 +3656,13 @@ def deploy(cfg, env=None, logf=log):
                      f"Запустите python stop.py — он проверит и отменит")
             raise
         if res["status"] == "ready":
-            return finish(offer, p, oid, res["api_url"], res["ssh"])
+            return finish(offer, p, oid, res["api_url"], res["ssh"], res.get("status_url"))
         # Заказ могли отменить снаружи (stop.py из соседнего окна): тогда «сервер не
         # поднялся» — это не сбой, и арендовать следующий нельзя
         if str(load_env().get("ORDER") or "") != str(oid):
             raise SystemExit(f"заказ {oid} отменён извне — очередь серверов дальше не идёт")
         logf(f"⛔ сервер {sid}: {res['why']} — отменяю заказ {oid}")
+        history.record("fail", order=oid, server=sid, reason=res.get("reason"), why=res.get("why"))
         if res.get("blacklist"):
             blacklist_add(sid, res["why"])
         # отмена не прошла — дальше нельзя: второй сервер оплачивался бы вместе с первым
@@ -2792,6 +3675,9 @@ def deploy(cfg, env=None, logf=log):
                    f"не пробую, там было бы то же самое. Что сделать, написано в логе выше")
             tg(env, "⛔ " + msg)
             raise SystemExit(msg)
+        if res.get("fatal"):
+            tg(env, "⛔ " + res["fatal"])
+            raise SystemExit(res["fatal"])
         if res.get("model_problem"):
             msg = (f"⛔ модель скачалась, но движок не запустился на сервере {sid} — похоже, "
                    f"дело в модели или контексте, а не в сервере. Остальные серверы очереди "
@@ -2931,6 +3817,10 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
                         done.set()
                         raise SystemExit("llama.cpp не знает архитектуру этой сборки — все серверы "
                                          "гонки отменены. Что сделать, написано в логе выше")
+                    if res.get("fatal"):
+                        # на других серверах гонки будет то же самое — заканчиваем сразу
+                        done.set()
+                        raise SystemExit(res["fatal"] + " (все серверы гонки отменены)")
                     if res.get("access_denied"):
                         # закрытая модель не скачается ни на одном сервере — гонку
                         # заканчиваем сразу, finally ниже отменит все её заказы
@@ -2961,7 +3851,10 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
                     if eta > best * RACE_CULL_RATIO + RACE_CULL_SLACK:
                         r = racers[oid]
                         r["cull"] = True
-                        r["lg"](f"отстаёт: докачает через ~{eta / 60:.0f} мин, лидер — через "
+                        # при почти нулевой скорости ETA выходит в миллионы минут
+                        when = (f"~{eta / 60:.0f} мин" if eta < 24 * 3600
+                                else "неизвестно когда — скачивание почти стоит")
+                        r["lg"](f"отстаёт: докачает через {when}, лидер — через "
                                 f"~{best / 60:.0f} мин. Отменяю, чтобы не платить зря")
                         if cancel_order_safe(clore, oid, None, r["lg"]) is None:
                             untrack(oid)
@@ -3003,7 +3896,7 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
     r = racers[winner]
     res = r["res"]
     logf(f"победил сервер {r['sid']} за {(time.time() - r['t0']) / 60:.0f} мин")
-    return finish(r["offer"], r["p"], winner, res["api_url"], res["ssh"])
+    return finish(r["offer"], r["p"], winner, res["api_url"], res["ssh"], res.get("status_url"))
 
 
 # ---------- CLI ----------
@@ -3012,10 +3905,10 @@ def main():
     ap.add_argument("--model", help="ссылка на HF или owner/name")
     ap.add_argument("--ctx", type=int, help="контекст (по умолчанию из конфига модели)")
     ap.add_argument("--max-price", type=float, help="потолок цены в долларах за час, например 1.5")
-    ap.add_argument("--currency", default="auto",
+    ap.add_argument("--currency", default=None,
                     choices=["auto"] + CURRENCIES,
                     help="валюта списания с баланса Clore; auto — самая дешёвая из доступных")
-    ap.add_argument("--order-type", default="on-demand", choices=["on-demand", "spot"])
+    ap.add_argument("--order-type", default=None, choices=["on-demand", "spot"])
     ap.add_argument("--server", help=f"арендовать конкретные серверы Clore по id; через "
                                      f"запятую можно указать до {MAX_PICK_SERVERS} — они "
                                      f"образуют очередь: не поднялся первый, берём следующий")
@@ -3023,6 +3916,10 @@ def main():
     ap.add_argument("--gguf-file", help="какой квант брать из GGUF-репозитория "
                                         "(путь внутри репозитория; по умолчанию Q4_K_M)")
     ap.add_argument("--image", help="переопределить docker-образ")
+    ap.add_argument("--min-disk", type=float, help="диск сервера не меньше, GB (по умолчанию — под веса)")
+    ap.add_argument("--min-ram", type=float, help="оперативка сервера не меньше, GB")
+    ap.add_argument("--engine", choices=["auto", "strata", "llamacpp"], default=None,
+                    help="движок для моделей, которые умеет Strata (по умолчанию — Strata, где он есть)")
     ap.add_argument("--no-opencode", action="store_true",
                     help="не переключать OpenCode на эту модель (для пакетных проверок)")
     ap.add_argument("--allow-old-gpu", action="store_true",
@@ -3041,19 +3938,45 @@ def main():
                     help="ставить на все серверы из --server параллельно и оставить самый быстрый")
     ap.add_argument("--force", action="store_true", help="арендовать ещё один сервер")
     ap.add_argument("--dry-run", action="store_true", help="только показать кандидатов")
+    ap.add_argument("--no-preset", action="store_true",
+                    help="не брать пресет по умолчанию из UI (модель — из --model или .env)")
     args = ap.parse_args()
 
     env = load_env()
-    if not env.get("CLORE_API_KEY"):
-        raise SystemExit("в .env нет CLORE_API_KEY — задайте его в UI (ui.bat) или вручную")
-    res = deploy({"model": args.model, "ctx": args.ctx, "max_price_usd": args.max_price,
-                  "currency": args.currency, "order_type": args.order_type,
-                  "server_ids": args.server, "gpu_filter": args.gpu, "image": args.image,
-                  "gguf_file": args.gguf_file, "skip_opencode": args.no_opencode,
-                  "allow_old_gpu": args.allow_old_gpu, "spread": args.spread,
-                  "cpu_moe": args.cpu_moe,
-                  "exclude_hosts": args.exclude_hosts, "race": args.race,
-                  "force": args.force, "dry_run": args.dry_run}, env)
+    # Пресет по умолчанию (задаётся в UI) — то, что ставится запуском deploy.bat без
+    # флагов. С --model ставится другая модель, и квант/контекст пресета к ней не относятся.
+    base = {}
+    if not args.no_preset and not args.model:
+        preset = load_preset()
+        if preset.get("model"):
+            # «is not», а не «in»: min_net = 0 («сеть любая») равен False и иначе потерялся бы
+            base = {k: v for k, v in preset_cfg(preset).items() if v is not None and v is not False}
+            price = f"до ${base['max_price_usd']}/ч" if base.get("max_price_usd") else "цена любая"
+            log(f"пресет по умолчанию: {base['model']}"
+                + (f" · {base['gguf_file']}" if base.get("gguf_file") else "")
+                + (f" · контекст {base['ctx']}" if base.get("ctx") else "")
+                + f" · {price}" + (" · эксперты в RAM" if base.get("cpu_moe") else ""))
+    cli = {"model": args.model, "ctx": args.ctx, "max_price_usd": args.max_price,
+           "currency": args.currency, "order_type": args.order_type,
+           "server_ids": args.server, "gpu_filter": args.gpu, "image": args.image,
+           "gguf_file": args.gguf_file, "skip_opencode": args.no_opencode,
+           "allow_old_gpu": args.allow_old_gpu, "spread": args.spread,
+           "cpu_moe": args.cpu_moe,
+           "engine": args.engine,
+           "min_disk": args.min_disk,
+           "min_ram": args.min_ram,
+           "exclude_hosts": args.exclude_hosts, "race": args.race,
+           "force": args.force, "dry_run": args.dry_run}
+    # флаг командной строки сильнее пресета; не заданный флаг пресет не затирает
+    cfg = {**base, **{k: v for k, v in cli.items() if v is not None and v is not False}}
+    cfg.setdefault("currency", "auto")
+    cfg.setdefault("order_type", "on-demand")
+    provider = provider_of(env, cfg.get("provider"))
+    cfg["provider"] = provider
+    if not provider_key(env, provider):
+        raise SystemExit(f"в .env нет {PROVIDERS[provider]['key']} — задайте его в UI "
+                         f"(ui.bat, вкладка «Настройки») или вручную")
+    res = deploy(cfg, env)
     return 0 if res.get("status") in ("ready", "already-running", "dry-run") else 1
 
 

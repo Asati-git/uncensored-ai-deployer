@@ -63,7 +63,7 @@ function setProvider(id) {
   if ($('offers')) $('offers').innerHTML = '';
   renderPlan();
   if (document.querySelector('.tab.active')?.dataset.tab === 'server') autoOffers();
-  if (document.querySelector('.tab.active')?.dataset.tab === 'orders') { loadOrders(); loadWallets(); }
+  if (document.querySelector('.tab.active')?.dataset.tab === 'orders') { loadOrders(); loadWallets(); loadHistory(); }
 }
 
 const PERIOD_NOTE = {
@@ -168,14 +168,14 @@ const fmtCtx = (c) => !c ? '—' : c >= 1e6 ? +(c / 1e6).toFixed(1) + 'M'
 // Бейдж нативного контекста модели. Агенту (OpenCode) мало 128k — сессия постоянно
 // сжимается, поэтому длинный контекст выделяем цветом
 const ctxBadge = (c) => !c ? '' : `<span class="badge ctx${c >= 500000 ? ' long' : c < 131072 ? ' short' : ''}"
-  title="Нативный контекст модели — сколько токенов она держит в одной сессии">контекст ${fmtCtx(c)}</span>`;
+  title="Нативный контекст модели — потолок, а не обещание: сколько войдёт на деле, зависит от видеопамяти сервера (см. список серверов)">контекст до ${fmtCtx(c)}</span>`;
 
 // ───────── вкладки ─────────
 document.querySelectorAll('.tab').forEach((tab) => {
   tab.onclick = () => {
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t === tab));
     document.querySelectorAll('.page').forEach((p) => p.classList.toggle('active', p.id === 'page-' + tab.dataset.tab));
-    if (tab.dataset.tab === 'orders') { loadOrders(); loadWallets(); }
+    if (tab.dataset.tab === 'orders') { loadOrders(); loadWallets(); loadHistory(); }
     if (tab.dataset.tab === 'server') autoOffers();
     if (STEPS.clore.includes(tab.dataset.tab) || STEPS.pc.includes(tab.dataset.tab)) state.lastStep = tab.dataset.tab;
     updateStepNav();
@@ -535,6 +535,8 @@ function applyQuant(o) {
   if ($('kv-vram-moe') && o.vram_cpu_moe_gib) $('kv-vram-moe').textContent = `≈ ${o.vram_cpu_moe_gib} GiB`;
   if ($('kv-ram') && o.ram_gb) $('kv-ram').textContent = `${o.ram_gb} GB`;
   if ($('kv-disk')) $('kv-disk').textContent = `${o.disk_gb} GB`;
+  // у Strata свои требования, и не каждый квант он принимает — карточку заново
+  if (state.model.strata) renderModelCard(state.model);
   // селекты в карточке и в списке должны показывать одно и то же
   document.querySelectorAll('.quant select').forEach((s) => { s.value = o.path; });
   document.querySelectorAll('.qsummary').forEach((n) => (n.textContent = quantSummary(state.model)));
@@ -582,11 +584,28 @@ function accessNote(m) {
     </div>`;
 }
 
+document.addEventListener('change', (e) => {
+  if (e.target?.id !== 'engine-pick') return;
+  localStorage.setItem('enginePref', e.target.value);
+  // от движка зависят и требования к серверу, и оценка скорости — список заново
+  state.offers = []; state.offersData = null; state.offersSig = null;
+  if (state.model) renderModelCard(state.model);
+  applyNeed();
+  renderPlan();
+  autoOffers();
+});
+
 // «Проверить доступ снова» — карточка перерисовывается часто, поэтому слушаем на документе
 document.addEventListener('click', (e) => { if (e.target?.id === 'btn-access-recheck') pickModel(); });
 
 function renderModelCard(m) {
-  const engines = { tabby: 'TabbyAPI (ExLlamaV3)', llamacpp: 'llama.cpp server', vllm: 'vLLM' };
+  const engines = { tabby: 'TabbyAPI (ExLlamaV3)', llamacpp: 'llama.cpp server', vllm: 'vLLM', strata: 'Strata' };
+  const sn = strataOn() ? strataNeeds() : null;
+  const engineKv = m.strata && state.where !== 'pc'
+    ? `<div class="kv"><select id="engine-pick" title="Strata держит самых частых экспертов в видеопамяти, остальных — в RAM, и угадывает следующие токены (MTP). На наших замерах Qwen3.8-Flash-Next на нём в ~4 раза быстрее llama.cpp и в 10+ раз быстрее читает промпт">
+         <option value="auto"${strataOn() ? ' selected' : ''}>⚡ Strata (≈${m.strata.speedup || 4}× быстрее)</option>
+         <option value="llamacpp"${strataOn() ? '' : ' selected'}>llama.cpp server</option></select><span>движок</span></div>`
+    : `<div class="kv"><b>${esc(engines[m.engine] || m.engine)}</b><span>движок</span></div>`;
   $('model-card').innerHTML = `
     <div class="row" style="justify-content:space-between">
       <div class="name"><a href="${esc(m.url)}" target="_blank" rel="noreferrer">${esc(m.repo_id)}</a></div>
@@ -598,9 +617,10 @@ function renderModelCard(m) {
     </div>
     ${accessNote(m)}
     <div class="grid">
-      <div class="kv"><b>${esc(engines[m.engine] || m.engine)}</b><span>движок</span></div>
+      ${engineKv}
       <div class="kv"><b id="kv-weights">${m.weights_gib} GiB</b><span>веса (скачать)</span></div>
-      <div class="kv"><b id="kv-vram">≈ ${m.vram_gib} GiB</b><span>нужно VRAM</span></div>
+      ${sn ? `<div class="kv"><b>${sn.ram_gb} GB</b><span>нужно RAM (лучше ${sn.ram_good_gb})</span></div>` : ''}
+      <div class="kv"><b id="kv-vram">≈ ${sn ? sn.vram_gib : m.vram_gib} GiB</b><span>нужно VRAM${sn ? ' (одна карта)' : ''}</span></div>
       ${m.cpu_moe ? `<div class="kv"><b id="kv-vram-moe">≈ ${m.vram_cpu_moe_gib} GiB</b>
         <span>VRAM с экспертами в RAM</span></div>
       <div class="kv"><b id="kv-ram">${m.ram_gb} GB</b><span>нужно RAM для этого</span></div>` : ''}
@@ -619,6 +639,9 @@ function renderModelCard(m) {
       файлы записаны с архитектурой «${esc(m.arch)}», а llama.cpp такой не знает — их делали под
       экспериментальную ветку. Возьмите другую GGUF-сборку этой модели${m.arch_near
         ? ` (в метаданных GGUF должна стоять архитектура «${esc(m.arch_near)}»)` : ''}.</p>` : ''}
+    ${m.no_llamacpp && m.arch_supported !== false ? `<p class="warn-text" style="margin:8px 0 0">⚠ Эта сборка
+      не запустится в llama.cpp — так сказано в её описании: «${esc(m.no_llamacpp)}». Ей нужен
+      другой движок; возьмите другую GGUF-сборку этой модели.</p>` : ''}
     ${m.ctx_max && m.ctx_max > m.ctx ? `<p class="muted" style="margin:6px 0 0">Модель держит
       ${fmtCtx(m.ctx_max)} контекста, по умолчанию берём ${fmtCtx(m.ctx)}: на полном KV-кэш
       занял бы ${m.ctx ? Math.round(m.kv_gib * m.ctx_max / m.ctx) : '?'} GiB VRAM. Поднять — поле «контекст» выше, пересчитается сразу.</p>` : ''}
@@ -662,14 +685,45 @@ function offerMatches(query, o) {
 // Всё, от чего зависит список серверов. Запоминаем при поиске и сравниваем потом: сменили
 // квант, тип заказа или фильтр — список и цены в нём уже не про то, что будет арендовано.
 function offersSig() {
-  return JSON.stringify([state.provider, state.model?.repo_id, state.gguf_file, $('order-type').value, $('f-vram').value,
+  return JSON.stringify([state.provider, state.model?.repo_id, state.gguf_file, state.model?.ctx, $('order-type').value, $('f-vram').value,
     $('f-disk').value, $('f-net').value, $('f-ram').value, $('f-price').value.trim(),
     Boolean($('f-old-gpu')?.checked), cpuMoeOn(), $('f-sort').value]);
 }
 
 // Сколько VRAM нужно модели с текущим квантом и режимом
 const needVram = () => (state.model ? (cpuMoeOn() ? state.model.vram_cpu_moe_gib : state.model.vram_gib) : 0);
-const vramShort = (o) => Boolean(state.model) && Number(o.vram_gb) < needVram();
+// «Мало VRAM» — модель не влезает совсем. Нехватку только под полный контекст показывает
+// бейдж контекста («≈110k из 262k»): контекст движок урежет сам, и сервер рабочий
+const vramShort = (o) => Boolean(state.model) && (o.ctx_est !== undefined ? o.ctx_est === 0
+  : Number(o.vram_gb) < needVram());
+// Какой контекст модель получит на этом сервере (оценка сервера — та же, что у деплоя).
+// Нативный контекст из карточки модели — потолок, а не обещание: Q8 на 27 ГиБ на карте
+// в 32 ГБ получает ≈110k из 262k, остальное место съедают веса.
+function ctxOnServer(o, plain) {
+  if (o.ctx_est === undefined || !state.model) return '';
+  const full = state.model.ctx;
+  // Такая же карта с этой моделью уже арендовалась — замер из журнала аренд вместо оценки
+  const m = o.measured;
+  if (m && m.ctx) {
+    const extra = [m.tps ? `генерация ${Math.round(m.tps)} ток/с` : '',
+      m.pp_tps ? `обработка промпта ${Math.round(m.pp_tps)} ток/с` : '',
+      m.tool_call === 'fail' ? 'вызов инструментов НЕ работал' : ''].filter(Boolean).join(', ');
+    const tip = `замер прошлой аренды такой же карты с этой моделью: контекст ${m.ctx.toLocaleString('ru-RU')} токенов${extra ? ', ' + extra : ''}`;
+    return plain ? `контекст ${fmtCtx(m.ctx)} (измерено)`
+      : `<span class="badge ctx" title="${esc(tip)}">контекст ${fmtCtx(m.ctx)} · измерено</span>`;
+  }
+  if (!o.ctx_est) {
+    return plain ? 'контекст: модель не влезет'
+      : '<span class="badge gated" title="после весов модели на кэш контекста не остаётся видеопамяти">контекст: не влезет</span>';
+  }
+  if (o.ctx_est >= full) {
+    return plain ? `контекст ${fmtCtx(full)} — полный`
+      : `<span class="badge ctx" title="весь контекст модели помещается в видеопамять">контекст ${fmtCtx(full)}</span>`;
+  }
+  const tip = `на этом сервере войдёт ≈${o.ctx_est.toLocaleString('ru-RU')} токенов из ${full.toLocaleString('ru-RU')}: остальную видеопамять занимают веса. Больше контекста — карта крупнее или квант поменьше`;
+  return plain ? `контекст ≈${fmtCtx(o.ctx_est)} из ${fmtCtx(full)}`
+    : `<span class="badge ${o.ctx_est < 65536 ? 'gated' : 'warn'}" title="${esc(tip)}">контекст ≈${fmtCtx(o.ctx_est)} из ${fmtCtx(full)}</span>`;
+}
 
 function refreshOffersView() {
   if (state.offersData) renderOffers();
@@ -701,8 +755,8 @@ function renderOffers() {
   const banned = (hidden || {})['в чёрном списке'] || 0;
   const banNote = banned
     ? `<p class="muted">В чёрном списке <b>${banned}</b> ${banned === 1 ? 'сервер' : 'серверов'} —
-       не поднялись или качали вдвое медленнее заявленного.
-       <a href="#" id="ban-clear">очистить список</a></p>`
+       не поднялись или качали вдвое медленнее заявленного. Через 30 дней (молчавшие — через 7)
+       они вернутся в подбор сами. <a href="#" id="ban-clear">очистить список</a></p>`
     : '';
   const foundNote = query
     ? `<p class="muted">По запросу «${esc(query)}» — <b>${shown.length}</b> из ${offers.length} загруженных.</p>`
@@ -794,6 +848,7 @@ function renderOffers() {
       <div class="side">
         ${i === 0 ? `<span class="badge">${$('f-sort').value === 'value' && o.tps_per_usd ? 'лучшая цена/скорость' : 'лучшая цена'}</span>` : ''}
         ${place >= 0 ? `<span class="badge tier">${place + 1}-й в очереди</span>` : ''}
+        ${ctxOnServer(o)}
         ${vramShort(o) ? `<span class="badge gated" title="нужно ≈${needVram()} ГиБ для выбранного кванта">мало VRAM</span>` : ''}
         ${split}
         <span class="tps" title="Оценка скорости генерации для выбранной модели и кванта: пропускная способность памяти карт / объём весов, читаемых на токен. Сверена с живыми замерами (±10%)">${
@@ -837,8 +892,33 @@ function tokenRead() {
   if (!moe || !moe.experts || !moe.active) return [w, 0];
   const share = Number(moe.expert_share) || 0;
   const experts = w * share * moe.active / moe.experts;
-  const shared = w * (1 - share);
-  return cpuMoeOn() ? [+shared.toFixed(3), +experts.toFixed(3)] : [+(shared + experts).toFixed(3), 0];
+  // n-gram таблица (host_share) лежит в RAM и читается по строкам — в объём на токен не входит
+  const shared = w * Math.max(1 - share - (Number(moe.host_share) || 0), 0);
+  return (cpuMoeOn() || strataOn()) ? [+shared.toFixed(3), +experts.toFixed(3)]
+    : [+(shared + experts).toFixed(3), 0];
+}
+
+// Strata: модели его архитектур идут на нём, если пользователь не выбрал llama.cpp.
+// На своём ПК — всегда llama.cpp (Strata ставится только на арендованный сервер).
+function enginePref() {
+  return localStorage.getItem('enginePref') || state.env?.settings?.ENGINE_PREF?.value || 'auto';
+}
+// Пойдёт ли модель на Strata при аренде сервера (без учёта режима «Сервер / Мой ПК»)
+function strataFor(m) {
+  if (!m || !m.strata) return false;
+  // выбранный квант Strata не примет (Q2_K, -MTP, AtomicChat и т.п.) — этот квант на llama.cpp
+  const o = (m.gguf_options || []).find((x) => x.path === state.gguf_file);
+  if (o && o.strata === false) return false;
+  return enginePref() !== 'llamacpp';
+}
+function strataOn() {
+  return state.where !== 'pc' && strataFor(state.model);
+}
+function effEngine() { return strataOn() ? 'strata' : (state.model?.engine || ''); }
+function strataNeeds() {
+  const m = state.model;
+  const o = (m?.gguf_options || []).find((x) => x.path === state.gguf_file);
+  return o?.strata || m?.strata_needs || null;
 }
 
 function cpuMoeOn() {
@@ -850,12 +930,19 @@ function applyNeed() {
   const m = state.model;
   if (!m) return;
   const box = $('f-cpu-moe');
+  const sn = strataOn() ? strataNeeds() : null;
   if (box) {
-    box.closest('label').style.display = m.cpu_moe ? '' : 'none';
-    if (!m.cpu_moe) box.checked = false;
+    // у Strata эксперты и так в оперативке — галочка не нужна
+    box.closest('label').style.display = m.cpu_moe && !sn ? '' : 'none';
+    if (!m.cpu_moe || sn) box.checked = false;
   }
-  $('f-vram').value = Math.ceil(cpuMoeOn() ? m.vram_cpu_moe_gib : m.vram_gib);
-  $('f-ram').value = cpuMoeOn() ? m.ram_gb : '';
+  if (sn) {
+    $('f-vram').value = Math.ceil(sn.vram_gib);
+    $('f-ram').value = sn.ram_gb;
+  } else {
+    $('f-vram').value = Math.ceil(cpuMoeOn() ? m.vram_cpu_moe_gib : m.vram_gib);
+    $('f-ram').value = cpuMoeOn() ? m.ram_gb : '';
+  }
   refreshOffersView();
 }
 
@@ -885,7 +972,7 @@ async function loadOffers() {
       min_net: $('f-net').value || '0', ram: $('f-ram').value || '0',
       weights: String(state.model?.weights_gib || 0), limit: String(OFFERS_POOL),
       // без модели движок неизвестен — тогда показываем всё, включая старые карты
-      engine: state.model?.engine || '', quant: state.model?.precision || '',
+      engine: effEngine(), quant: state.model?.precision || '',
       old_gpu: $('f-old-gpu')?.checked ? '1' : '',
       // по ним сервер оценивает скорость генерации на каждой карте
       read_gpu: String(tokenRead()[0]), read_ram: String(tokenRead()[1]),
@@ -896,6 +983,12 @@ async function loadOffers() {
       // список и автоподбор расходились на ровном месте.
       cpu_moe: cpuMoeOn() ? '1' : '',
     });
+    // по модели, кванту и контексту сервер считает, сколько контекста войдёт на каждую карту
+    if (state.model) {
+      q.set('model', state.model.repo_id);
+      q.set('mctx', String(state.model.ctx || ''));
+      q.set('gguf', state.gguf_file || '');
+    }
     if (price) q.set('max_price', price);
     q.set('provider', state.provider);
     const data = await api('/api/offers?' + q, null, OFFERS_TIMEOUT_MS);
@@ -949,13 +1042,14 @@ function renderPlan() {
            первой, остальные отменю:`
         : 'очередь аренды — пробую по порядку, пока один не поднимется:'}</div>
        <ol class="muted plan-queue">${queue.map((o) => `<li>сервер ${o.id}:
-         ${o.gpu_count}× ${esc(o.gpu)}, ${o.vram_gb} GiB VRAM, ${fmtUsd(o.price_used)}${vramShort(o)
+         ${o.gpu_count}× ${esc(o.gpu)}, ${o.vram_gb} GiB VRAM, ${fmtUsd(o.price_used)}${
+           ctxOnServer(o, true) ? ', ' + ctxOnServer(o, true) : ''}${vramShort(o)
            ? ` <span class="warn-text">— мало VRAM для этого кванта (нужно ≈${needVram()} ГиБ)</span>` : ''}</li>`).join('')}</ol>
        ${state.offersSig && state.offersSig !== offersSig()
          ? '<div class="warn-text">⚠ цены в очереди — с прошлого поиска, а фильтры с тех пор менялись</div>' : ''}`
     : '<div class="muted" style="margin-top:6px">сервер не выбран — возьму самый выгодный из подходящих автоматически</div>';
   $('plan').innerHTML = `
-    <div><b>${esc(m.repo_id)}</b> · ${esc(m.format)} → ${esc(m.engine)} · контекст ${fmtCtx(m.ctx)}</div>
+    <div><b>${esc(m.repo_id)}</b> · ${esc(m.format)} → ${esc(effEngine() || m.engine)} · контекст ${fmtCtx(strataOn() ? (m.strata_ctx || m.ctx) : m.ctx)}</div>
     ${servers}
     <div class="muted">тип заказа: ${esc($('order-type').value)} · оплата: автоматически USDC, BTC или CLORE по курсу</div>`;
 }
@@ -988,6 +1082,8 @@ async function startDeploy(dryRun) {
       ssh_password: $('d-ssh').value.trim(),
       gguf_file: state.gguf_file || '',
       cpu_moe: cpuMoeOn(),
+      // движок явно: иначе деплой выбрал бы Strata, даже если в карточке стоит llama.cpp
+      engine: state.model?.strata ? (strataOn() ? 'strata' : 'llamacpp') : '',
       race: $('d-race').checked && state.offers.length > 1,
       force: $('d-force').checked,
       dry_run: !!dryRun,
@@ -1078,6 +1174,7 @@ function pollJob() {
 async function loadOrders() {
   const box = $('orders');
   box.innerHTML = '<p class="muted">загружаю…</p>';
+  loadIdleNote();
   try {
     const { orders } = await api(withProvider('/api/orders'));
     box.innerHTML = '';
@@ -1106,6 +1203,61 @@ async function loadOrders() {
         catch (e) { toast(e.message, true); } finally { busy(use, false); }
       };
       item.querySelector('[data-act="cancel"]').onclick = (e) => cancelOrder(o.id, e.target);
+      box.appendChild(item);
+    });
+  } catch (e) { box.innerHTML = `<p class="muted">ошибка: ${esc(e.message)}</p>`; }
+}
+
+// Сторож простоя: сколько заказ простаивает и когда будет отменён
+async function loadIdleNote() {
+  const note = $('idle-note');
+  if (!note) return;
+  try {
+    const st = await api('/api/idle');
+    if (!st.enabled) {
+      note.textContent = 'Сторож простоя выключен (настройка «Отменять простаивающий сервер через»): сервер оплачивается, пока вы его не отмените.';
+      return;
+    }
+    const parts = Object.entries(st.orders || {}).map(([id, v]) => {
+      if (v.watch === 'metrics') return `заказ ${id}: без запросов ${v.idle_min} мин${v.stop_in_min != null ? `, отмена через ${v.stop_in_min} мин` : ''}`;
+      if (v.watch === 'no-metrics') return `заказ ${id}: метрики не читаются (старая сборка движка или другой ключ API) — по простою не отменяется`;
+      if (v.watch === 'dead') return `заказ ${id}: не отвечает ${v.dead_min} мин`;
+      return '';
+    }).filter(Boolean);
+    note.textContent = `Сторож простоя: отменяет сервер после ${st.limit_min} мин без запросов`
+      + (st.running ? '' : ' (сейчас не запущен)') + (parts.length ? ' · ' + parts.join(' · ') : '') + '.';
+  } catch (e) { note.textContent = ''; }
+}
+
+// Журнал аренд: прогноз против факта и деньги
+async function loadHistory() {
+  const box = $('history');
+  const sum = $('history-sum');
+  if (!box) return;
+  box.innerHTML = '<p class="muted">загружаю…</p>';
+  try {
+    const { summary: s, orders } = await api('/api/history');
+    if (!s.rented) { sum.innerHTML = ''; box.innerHTML = '<p class="muted">аренд пока не было</p>'; return; }
+    const wastedPct = s.spent ? Math.round(s.wasted / s.spent * 100) : 0;
+    sum.innerHTML = `<p>Аренд: <b>${s.rented}</b>, поднялись <b>${s.ready}</b>, не поднялись <b>${s.failed}</b>${s.open ? `, поднимаются ${s.open}` : ''}.
+      Потрачено ≈ <b>$${s.spent.toFixed(2)}</b>${s.wasted ? `, из них на неподнявшиеся $${s.wasted.toFixed(2)} (${wastedPct}%)` : ''}${s.per_working != null ? ` · рабочий сервер обходится ≈ $${s.per_working.toFixed(2)}` : ''}${s.median_ready_min != null ? ` · до готовности обычно ${s.median_ready_min} мин` : ''}.</p>`;
+    box.innerHTML = '';
+    orders.forEach((o) => {
+      const item = el('div', 'item');
+      const when = o.t_rent ? new Date(o.t_rent * 1000).toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '';
+      const pair = (est, real, f) => real != null
+        ? `${f(real)}${est ? ` <span class="muted">(прогноз ${f(est)})</span>` : ''}`
+        : (est ? `<span class="muted">прогноз ${f(est)}</span>` : '—');
+      const outcome = o.outcome === 'ready' ? (o.open ? '✅ работает' : '✅ работал')
+        : o.outcome === 'fail' ? `⛔ ${esc(o.fail_reason || 'не поднялся')}` : (o.open ? '⏳ поднимается' : '— закрыт');
+      const tool = o.tool_call === 'ok' ? ' · инструменты ✅' : o.tool_call === 'fail' ? ' · инструменты ⛔' : '';
+      item.innerHTML = `<div class="main">
+          <div class="name">${when} · ${o.gpu_count > 1 ? o.gpu_count + '× ' : ''}${esc(o.gpu || '?')} <span class="muted">· ${esc((o.repo || '').split('/').pop())}</span></div>
+          <div class="meta">${outcome}${tool} · контекст ${pair(o.ctx_pred, o.ctx_real, fmtCtx)}
+            · скорость ${pair(o.tps_est, o.tps, (v) => Math.round(v) + ' ток/с')}${o.pp_tps ? ` · промпт ${Math.round(o.pp_tps)} ток/с` : ''}${o.end_how === 'idle' ? ' · отменён сторожем простоя' : ''}</div>
+        </div>
+        <div class="side"><b>$${(o.cost || 0).toFixed(2)}</b><br><span class="muted">${fmtUsd(o.price_usd)}</span></div>`;
+      if (o.tool_detail && o.tool_call === 'fail') item.title = o.tool_detail;
       box.appendChild(item);
     });
   } catch (e) { box.innerHTML = `<p class="muted">ошибка: ${esc(e.message)}</p>`; }
@@ -1728,6 +1880,7 @@ $('btn-job-stop').onclick = async () => {
 };
 $('btn-orders').onclick = loadOrders;
 $('btn-wallets').onclick = loadWallets;
+$('btn-history').onclick = loadHistory;
 $('btn-save').onclick = saveSettings;
 $('btn-refresh').onclick = () => loadState().then(() => toast('обновлено'));
 $('btn-genkey').onclick = () => {
@@ -1783,5 +1936,115 @@ if ($('job-pill')) {
   };
 }
 
-loadState().then(() => { state.booted = true; return searchModels(); }).catch((e) => toast(e.message, true));
+// ───────── пресет по умолчанию ─────────
+// Хранится на сервере (preset.json рядом с .env), а не в браузере: deploy.bat без флагов
+// разворачивает именно его. Поля, которых нет в форме пресета (площадка, фильтры серверов),
+// приходят из «Взять текущий выбор» и живут в state.presetExtra.
+const PRESET_EXTRA = ['provider', 'currency', 'gpu_filter', 'min_net', 'min_ram', 'old_gpu', 'sort', 'image', 'engine'];
+
+function fillPreset(p) {
+  p = p || {};
+  $('p-model').value = p.model || '';
+  $('p-gguf').value = p.gguf_file || '';
+  $('p-ctx').value = p.ctx || '';
+  $('p-price').value = p.max_price || '';
+  $('p-order').value = p.order_type === 'spot' ? 'spot' : 'on-demand';
+  $('p-cpu-moe').checked = Boolean(p.cpu_moe);
+  state.presetExtra = Object.fromEntries(PRESET_EXTRA.filter((k) => p[k] !== undefined && p[k] !== '').map((k) => [k, p[k]]));
+  renderPresetNote(p.model ? 'сохранён' : 'не задан — deploy.bat возьмёт модель из .env (последнюю развёрнутую)');
+}
+
+function renderPresetNote(head) {
+  const x = state.presetExtra || {};
+  const prov = (state.providers || []).find((p) => p.id === x.provider);
+  const parts = [];
+  if (prov) parts.push(`площадка ${esc(prov.title)}`);
+  if (x.gpu_filter) parts.push(`поиск «${esc(x.gpu_filter)}»`);
+  if (x.min_net !== undefined) parts.push(`сеть ≥ ${esc(x.min_net)} Mbps`);
+  if (x.min_ram) parts.push(`RAM ≥ ${esc(x.min_ram)} GB`);
+  if (x.old_gpu) parts.push('старые GPU разрешены');
+  if (x.sort) parts.push(x.sort === 'price' ? 'сначала дешёвые' : 'по цене/скорости');
+  if (x.image) parts.push(`образ ${esc(x.image)}`);
+  $('p-note').innerHTML = `Пресет: ${esc(head)}${parts.length ? ' · ' + parts.join(' · ') : ''}`;
+}
+
+function presetFromForm() {
+  const price = $('p-price').value.trim().replace(',', '.');
+  if (price && !(Number(price) > 0)) throw new Error('«Цена ≤ $/ч» в пресете — число, например 0.5');
+  return {
+    ...(state.presetExtra || {}),
+    model: $('p-model').value.trim(),
+    gguf_file: $('p-gguf').value.trim(),
+    ctx: $('p-ctx').value.trim(),
+    max_price: price,
+    order_type: $('p-order').value,
+    cpu_moe: $('p-cpu-moe').checked,
+  };
+}
+
+async function loadPreset() {
+  try { fillPreset((await api('/api/preset')).preset); } catch (e) { $('p-note').textContent = 'пресет: ' + e.message; }
+}
+
+async function savePreset(quiet) {
+  const body = presetFromForm();
+  if (!body.model) throw new Error('в пресете не указана модель');
+  const r = await api('/api/preset', body);
+  fillPreset(r.preset);
+  if (!quiet) toast('пресет сохранён — deploy.bat теперь ставит его');
+}
+
+$('btn-p-take').onclick = () => {
+  if (!state.model) return toast('сначала выберите модель ниже', true);
+  const price = priceValue();
+  $('p-model').value = state.model.repo_id;
+  $('p-gguf').value = state.gguf_file || '';
+  $('p-ctx').value = $('model-ctx').value || '';
+  if (price && !Number.isNaN(price)) $('p-price').value = price;
+  $('p-order').value = $('order-type').value;
+  $('p-cpu-moe').checked = cpuMoeOn();
+  state.presetExtra = {
+    provider: state.provider,
+    gpu_filter: $('f-gpu').value.trim(),
+    min_net: $('f-net').value,
+    min_ram: $('f-ram').value,
+    old_gpu: Boolean($('f-old-gpu')?.checked),
+    sort: $('f-sort').value,
+    image: $('d-image').value.trim(),
+    // движок из карточки: Strata или llama.cpp для моделей, которые умеет Strata
+    engine: state.model.strata ? (strataFor(state.model) ? 'strata' : 'llamacpp') : '',
+  };
+  for (const k of Object.keys(state.presetExtra)) {
+    if (state.presetExtra[k] === '' || state.presetExtra[k] === false) delete state.presetExtra[k];
+  }
+  renderPresetNote('не сохранён — нажмите «Сохранить пресет»');
+};
+$('btn-p-save').onclick = async () => {
+  busy($('btn-p-save'), true, 'сохраняю…');
+  try { await savePreset(); } catch (e) { toast(e.message, true); }
+  finally { busy($('btn-p-save'), false); }
+};
+$('btn-p-clear').onclick = async () => {
+  if (!confirm('Удалить пресет по умолчанию?')) return;
+  try { fillPreset((await api('/api/preset', {})).preset); toast('пресет удалён'); }
+  catch (e) { toast(e.message, true); }
+};
+async function deployPreset(dryRun) {
+  const btn = dryRun ? $('btn-p-dry') : $('btn-p-deploy');
+  busy(btn, true, dryRun ? 'проверяю…' : 'запускаю…');
+  try {
+    await savePreset(true);        // ставим ровно то, что видно в полях
+    await api('/api/preset/deploy', { dry_run: !!dryRun });
+    if (state.where !== 'clore') setWhere('clore');
+    document.querySelector('.tab[data-tab="deploy"]').click();
+    state.jobSeenRunning = true;
+    pollJob();
+    toast(dryRun ? 'проверка пресета запущена' : 'деплой пресета запущен — следите за логом');
+  } catch (e) { toast(e.message, true); }
+  finally { busy(btn, false); }
+}
+$('btn-p-deploy').onclick = () => deployPreset(false);
+$('btn-p-dry').onclick = () => deployPreset(true);
+
+loadState().then(() => { state.booted = true; loadPreset(); return searchModels(); }).catch((e) => toast(e.message, true));
 pollJob();
