@@ -417,6 +417,14 @@
           <option value="0">выключить — больше контекста</option>
         </select>
       </label>
+      <label>Черновик из повторов (ngram-mod) <span class="muted">— когда агент переписывает файл
+        из контекста, llama.cpp угадывает десятки токенов подряд. Замер на RTX 5090 (Qwen3.8-27B):
+        правка файла 166 → 490 ток/с, на обычном тексте без изменений</span>
+        <select id="s-SPEC_NGRAM">
+          <option value="">включено (по умолчанию)</option>
+          <option value="0">выключить</option>
+        </select>
+      </label>
     </div>
     <div class="row">
       <button id="btn-save" class="primary">Сохранить</button>

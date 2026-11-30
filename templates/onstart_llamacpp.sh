@@ -179,6 +179,15 @@ if [ -n "${MOE_ARG}" ] || [ -z "${HAS_FIT}" ]; then
   NGL_ARG="-ngl 999"
 fi
 
+# Эксперты в RAM: промпт считается на карте, и на каждую порцию (-ub, по умолчанию 512
+# токенов) веса экспертов заново едут по PCIe. Порция в 4096 возит их в восемь раз реже.
+# Замер (RTX 5090, GLM-5.3-Flash UD-IQ2_XXS, 95 ГиБ): промпт 8k — 138 → 612 ток/с (59 → 14 с),
+# генерация 19 → 20. Буфер вычислений растёт на 1–2 ГиБ — его учитывает подбор --fit.
+BATCH_ARG=""
+if [ -n "${N_CPU_MOE}" ] && [ "${N_CPU_MOE}" -gt 0 ] 2>/dev/null; then
+  BATCH_ARG="-b 4096 -ub 4096"
+fi
+
 # Один слот на весь контекст, вытесненные диалоги — в оперативку (--cache-ram).
 # Было 4 слота на общем пуле (--kv-unified): пул в CTX токенов делился между ними, и
 # когда OpenCode слал разом сжатие сессии (61 тыс.) и подзадачу (40 тыс.) при пуле в
@@ -241,12 +250,32 @@ fi
 # генерация быстрее без отдельной черновой модели. Решение «есть ли головы» принимает
 # деплой по заголовку GGUF (MTP=1). Кэш черновика по умолчанию f16 — ставим q8_0, как у
 # основного. С экспертами в RAM не включаем: черновику MoE-модели тоже нужны эксперты.
+#
+# Черновик из повторов (ngram-mod): когда агент переписывает файл, который уже есть в
+# контексте, он угадывает десятки токенов подряд. Памяти почти не берёт (~16 МБ). Замер
+# (RTX 5090): Qwen3.8-27B Q6_K с MTP — правка файла 166 → 455 ток/с, через вызов инструмента
+# 166 → 490, код 147 → 179; без MTP — правка 64 → 330, код и текст без изменений;
+# Qwen3.6-35B-A3B — правка 436 → 803, текст 284 → 265. Тоже только без экспертов в RAM.
+# SPEC_NGRAM=0 — выключить.
 SPEC_ARG=""
-if [ "${MTP:-0}" = "1" ] && [ -z "${MOE_ARG}" ] && { [ -z "${N_CPU_MOE}" ] || [ "${N_CPU_MOE}" = 0 ]; } \
-   && "${LLAMA_BIN}/llama-server" --help 2>&1 | grep -q "draft-mtp"; then
-  SPEC_ARG="--spec-type draft-mtp --spec-draft-n-max ${MTP_N:-3} -ctkd q8_0 -ctvd q8_0"
-  echo "[setup] в модели есть головы MTP — включаю спекулятивное декодирование (draft-mtp)"
+SPEC_TYPE=""
+ALL_ON_GPU=""
+[ -z "${MOE_ARG}" ] && { [ -z "${N_CPU_MOE}" ] || [ "${N_CPU_MOE}" = 0 ]; } && ALL_ON_GPU=1
+LLAMA_HELP="$("${LLAMA_BIN}/llama-server" --help 2>&1)"
+if [ "${MTP:-0}" = "1" ] && [ -n "${ALL_ON_GPU}" ] && grep -q "draft-mtp" <<< "${LLAMA_HELP}"; then
+  SPEC_TYPE="draft-mtp"
 fi
+if [ "${SPEC_NGRAM:-1}" != 0 ] && [ -n "${ALL_ON_GPU}" ] && grep -q "ngram-mod" <<< "${LLAMA_HELP}"; then
+  SPEC_TYPE="${SPEC_TYPE:+${SPEC_TYPE},}ngram-mod"
+fi
+case "${SPEC_TYPE}" in
+  draft-mtp*)
+    SPEC_ARG="--spec-type ${SPEC_TYPE} --spec-draft-n-max ${MTP_N:-3} -ctkd q8_0 -ctvd q8_0"
+    echo "[setup] в модели есть головы MTP — включаю спекулятивное декодирование (${SPEC_TYPE}, n=${MTP_N:-3})" ;;
+  ngram-mod)
+    SPEC_ARG="--spec-type ngram-mod"
+    echo "[setup] включаю черновик из повторов (ngram-mod) — быстрее правки файлов" ;;
+esac
 
 launch_engine() {
   { set +x; } 2>/dev/null   # дальше без трассировки: в команде ключ API
@@ -256,7 +285,7 @@ launch_engine() {
     --host 0.0.0.0 --port "${PORT}" \
     --api-key "${API_KEY}" \
     ${CTX_ARG} ${NGL_ARG} --split-mode layer \
-    ${MOE_ARG} \
+    ${MOE_ARG} ${BATCH_ARG} \
     ${SLOT_ARG} ${THREAD_ARG} --metrics \
     --flash-attn on --jinja \
     --cache-type-k q8_0 --cache-type-v q8_0 ${SPEC_ARG} \

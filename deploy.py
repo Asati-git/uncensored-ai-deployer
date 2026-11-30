@@ -610,6 +610,25 @@ def mtp_enabled(env, cfg=None):
 MTP_DEFAULT = True
 
 
+def mtp_draft_n(info):
+    """
+    Сколько токенов угадывать головой MTP. Замер 2026-11-30 (RTX 5090, вместе с ngram-mod):
+    плотная Qwen3.8-27B Q6_K — n=5 быстрее n=3 на коде (179 против 157) при том же тексте;
+    MoE Qwen3.6-35B-A3B Q4 — n=5 проседает на тексте (223 против 265), поэтому там n=3.
+    """
+    return 3 if (info or {}).get("moe") else 5
+
+
+def ngram_enabled(env):
+    """
+    Черновик из повторов (ngram-mod): SPEC_NGRAM в .env, 0 — выключить. По умолчанию включён:
+    правка файла агентом на RTX 5090 — Qwen3.8-27B Q6_K 166 → 455 ток/с с MTP и 64 → 330 без
+    MTP, Qwen3.6-35B-A3B 436 → 803. Почти не берёт памяти; на обычном коде и тексте у плотной
+    модели без потерь, у MoE минус ~10%.
+    """
+    return str(env.get("SPEC_NGRAM", "") or "").strip().lower() not in ("0", "off", "no", "false")
+
+
 def render_onstart(info, env, ctx=None, gguf_file=None, save=True):
     """Готовит текст startup-скрипта и env-переменные заказа под движок модели."""
     engine = info["engine"]
@@ -3120,11 +3139,13 @@ def _deploy(cfg, env=None, logf=log):
             n_mtp = None
         if n_mtp and mtp_enabled(env, cfg):
             order_env["MTP"] = "1"
+            order_env["MTP_N"] = str(mtp_draft_n(info))
             logf(f"в файле модели есть головы MTP ({n_mtp}) — включаю спекулятивное "
                  f"декодирование (SPEC_MTP в .env; 0 — выключить)")
         elif n_mtp:
             logf("в файле модели есть головы MTP, но спекулятивное декодирование выключено "
                  "настройкой SPEC_MTP=0")
+        order_env["SPEC_NGRAM"] = "1" if ngram_enabled(env) else "0"
     command = build_command(script)
     image = cfg.get("image") or IMAGES[info["engine"]]
     # Раньше паролем были первые 32 символа ключа API, и он печатался в лог: кто видел

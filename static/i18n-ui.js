@@ -773,6 +773,10 @@ Object.assign(window.I18N_EN.exact, {
   'включено (по умолчанию)': 'on (default)',
   'включено': 'on',
   'выключить — больше контекста': 'off — more context',
+  'Черновик из повторов (ngram-mod)': 'Draft from repeats (ngram-mod)',
+  '— когда агент переписывает файл из контекста, llama.cpp угадывает десятки токенов подряд. Замер на RTX 5090 (Qwen3.8-27B): правка файла 166 → 490 ток/с, на обычном тексте без изменений':
+    '— when an agent rewrites a file that is already in context, llama.cpp guesses dozens of tokens in a row. Measured on an RTX 5090 (Qwen3.8-27B): file edits 166 → 490 tok/s, plain text unchanged',
+  'выключить': 'off',
   'Сторож простоя выключен (настройка «Отменять простаивающий сервер через»): сервер оплачивается, пока вы его не отмените.':
     'The idle watchdog is off (setting "Cancel an idle server after"): the server is billed until you cancel it.',
   '✅ работает': '✅ running',
