@@ -429,7 +429,7 @@ register_provider("clore", "Clore", "CLORE_API_KEY",
 # общие для UI и deploy.py и лежат в .env. Формат полей — как у тела /api/deploy в UI.
 PRESET_PATH = os.environ.get("UNCENSORED_PRESET") or os.path.join(HERE, "preset.json")
 PRESET_FIELDS = ("model", "gguf_file", "ctx", "max_price", "provider", "order_type",
-                 "currency", "cpu_moe", "gpu_filter", "min_net", "min_ram", "old_gpu",
+                 "currency", "cpu_moe", "full_ctx", "gpu_filter", "min_net", "min_ram", "old_gpu",
                  "sort", "image", "engine")
 
 
@@ -481,6 +481,7 @@ def preset_cfg(p):
             "order_type": p.get("order_type") or None,
             "currency": p.get("currency") or None,
             "cpu_moe": bool(p.get("cpu_moe")),
+            "full_ctx": bool(p.get("full_ctx")),
             "gpu_filter": (p.get("gpu_filter") or "").strip() or None,
             # 0 — осознанное «сеть любая», а не «не задано»
             "min_net": (0 if str(p.get("min_net")).strip() in ("0", "0.0")
@@ -2921,6 +2922,10 @@ def _deploy(cfg, env=None, logf=log):
         raise SystemExit("не выбрана модель: укажите её в UI или передайте --model owner/name")
     logf(f"разбираю модель {ref}…")
     info = hfmodels.model_info(ref, ctx=cfg.get("ctx"), token=env.get("HF_TOKEN") or None)
+    full_ctx = bool(cfg.get("full_ctx"))
+    if full_ctx and not cfg.get("ctx") and info.get("ctx_max") and info["ctx"] < info["ctx_max"]:
+        # «только полный контекст»: по умолчанию дорогой KV урезается — тут берём весь
+        info = hfmodels.model_info(ref, ctx=info["ctx_max"], token=env.get("HF_TOKEN") or None)
     # пользователь мог выбрать не тот квант, что стоит по умолчанию, — тогда и размер весов,
     # и требования к серверу другие. Без этого сервер подбирался бы под дефолтный квант.
     chosen = cfg.get("gguf_file")
@@ -2951,7 +2956,7 @@ def _deploy(cfg, env=None, logf=log):
         logf(f"квант {str(info.get('gguf_file')).split('/')[-1]} Strata не принимает — модель пойдёт на llama.cpp")
         info["strata"] = None
     if info.get("strata") and info["engine"] == hfmodels.ENGINE_LLAMACPP and pref != hfmodels.ENGINE_LLAMACPP:
-        hfmodels.use_strata(info)
+        hfmodels.use_strata(info, full=full_ctx)
         logf(f"движок Strata: эта модель на нём в ~{info['strata'].get('speedup', 4):g} раза быстрее, "
              f"чем на llama.cpp (горячие эксперты в видеопамяти, остальные в RAM, спекуляция MTP). "
              f"Нужно ≥{info['strata_ram_gb']} GB RAM (лучше {info['strata_ram_good_gb']}), карта от "
@@ -3052,10 +3057,22 @@ def _deploy(cfg, env=None, logf=log):
         balance_usd=bal_usd or None, spread=bool(cfg.get("spread")),
         need_ram=need_ram, cpu_moe=cpu_moe,
         read_gpu_gib=read_gpu, read_ram_gib=read_ram,
-        moe_fit=(hfmodels.moe_fit(info, info["weights_gib"], min(info["ctx"], hfmodels.MOE_CTX))
+        moe_fit=(hfmodels.moe_fit(info, info["weights_gib"],
+                                  info["ctx"] if full_ctx else min(info["ctx"], hfmodels.MOE_CTX))
                  if cpu_moe else None),
         sort=cfg.get("sort") or "value"), clore, logf, stop)
     check_stop(stop)
+    if full_ctx:
+        # «только полный контекст»: серверы, куда весь контекст не влезает, не предлагаем —
+        # та же оценка, что в списке UI. Выбранные руками проверит plan() перед арендой
+        def full_fits(o):
+            if info["engine"] == hfmodels.ENGINE_STRATA:
+                return o["vram_gb"] / max(o.get("gpu_count") or 1, 1) >= info["vram_gib"]
+            return hfmodels.server_ctx(info, o["vram_gb"], o.get("gpu_count") or 1, cpu_moe,
+                                       full=True)["ctx"] >= info["ctx"]
+        before = len(offers)
+        offers = [o for o in offers if full_fits(o)]
+        logf(f"только полный контекст ({info['ctx']}): подходит {len(offers)} серверов из {before}")
     picked = picked_servers(cfg)
     if picked:
         known = {int(o["id"]): o for o in offers}
@@ -3266,8 +3283,15 @@ def _deploy(cfg, env=None, logf=log):
         auto_ctx = llama and bool(info.get("ctx_max")) and info["ctx"] >= info["ctx_max"]
         if llama and n_cpu_moe:
             # эксперты в RAM: контекст не отдаём подбору на съедение (см. hfmodels.MOE_CTX)
-            fit_ctx = max(hfmodels.moe_ctx(info, offer["vram_gb"], offer.get("gpu_count") or 1),
+            fit_ctx = max(hfmodels.moe_ctx(info, offer["vram_gb"], offer.get("gpu_count") or 1,
+                                           full_ctx=full_ctx),
                           hfmodels.CTX_FLOOR)
+        if full_ctx and fit_ctx < info["ctx"]:
+            lg(f"⛔ полный контекст {info['ctx']} сюда не влезает (≈{fit_ctx}) — "
+               f"включено «только полный контекст», не арендую")
+            return None
+        if full_ctx:
+            auto_ctx = False     # ровно -c полного контекста: урезать его подбору нельзя
         if fit_ctx < info["ctx"]:
             lg(f"контекст на этом сервере ≈{fit_ctx} из {info['ctx']} — больше не влезает в "
                f"{offer['vram_gb']} GiB VRAM" + (" (точное значение подберёт llama.cpp)" if auto_ctx else
@@ -3955,6 +3979,9 @@ def main():
     ap.add_argument("--cpu-moe", action="store_true",
                     help="у MoE-модели держать экспертов в оперативке (llama.cpp): "
                          "карта нужна в разы скромнее, скорость ниже на проценты")
+    ap.add_argument("--full-ctx", action="store_true",
+                    help="только полный контекст модели: без потолка 131k у Strata и «экспертов "
+                         "в RAM», и только серверы, куда весь контекст влезает")
     ap.add_argument("--race", action="store_true",
                     help="ставить на все серверы из --server параллельно и оставить самый быстрый")
     ap.add_argument("--force", action="store_true", help="арендовать ещё один сервер")
@@ -3976,13 +4003,14 @@ def main():
             log(f"пресет по умолчанию: {base['model']}"
                 + (f" · {base['gguf_file']}" if base.get("gguf_file") else "")
                 + (f" · контекст {base['ctx']}" if base.get("ctx") else "")
-                + f" · {price}" + (" · эксперты в RAM" if base.get("cpu_moe") else ""))
+                + f" · {price}" + (" · эксперты в RAM" if base.get("cpu_moe") else "")
+                + (" · только полный контекст" if base.get("full_ctx") else ""))
     cli = {"model": args.model, "ctx": args.ctx, "max_price_usd": args.max_price,
            "currency": args.currency, "order_type": args.order_type,
            "server_ids": args.server, "gpu_filter": args.gpu, "image": args.image,
            "gguf_file": args.gguf_file, "skip_opencode": args.no_opencode,
            "allow_old_gpu": args.allow_old_gpu, "spread": args.spread,
-           "cpu_moe": args.cpu_moe,
+           "cpu_moe": args.cpu_moe, "full_ctx": args.full_ctx,
            "engine": args.engine,
            "min_disk": args.min_disk,
            "min_ram": args.min_ram,

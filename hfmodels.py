@@ -112,11 +112,17 @@ def strata_needs(info, weights_gib=None):
             "ram_good_gb": int(experts * 1.1 + host + 14)}
 
 
-def use_strata(info):
+def strata_ctx(info, full=False):
+    """Контекст под Strata: STRATA_CTX, а с «только полный контекст» — весь контекст модели."""
+    ctx = info.get("ctx") or STRATA_CTX
+    return ctx if full else min(ctx, STRATA_CTX)
+
+
+def use_strata(info, full=False):
     """Перевести модель на Strata: движок, требования к серверу, контекст. Изменяет info."""
     need = strata_needs(info)
     info.update(engine=ENGINE_STRATA, vram_gib=need["vram_gib"], strata_ram_gb=need["ram_gb"],
-                strata_ram_good_gb=need["ram_good_gb"], ctx=min(info.get("ctx") or STRATA_CTX, STRATA_CTX),
+                strata_ram_good_gb=need["ram_good_gb"], ctx=strata_ctx(info, full),
                 cpu_moe=None)
     return info
 
@@ -1871,7 +1877,7 @@ def llama_fit_ctx(info, gpu_weights_gib, vram_gb, gpus=1, host_gib=None):
     return min(n, ctx)
 
 
-def moe_ctx(info, vram_gb, gpus=1, weights_gib=None):
+def moe_ctx(info, vram_gb, gpus=1, weights_gib=None, full_ctx=False):
     """
     Контекст в режиме «эксперты в RAM». Влезает модель на карты целиком хотя бы с 32k —
     выгрузка не нужна, обычная оценка. Иначе контекст держим не ниже MOE_CTX (или полного,
@@ -1885,10 +1891,11 @@ def moe_ctx(info, vram_gb, gpus=1, weights_gib=None):
     fit = moe_fit(info, w, info["ctx"])
     cap = (llama_fit_ctx(info, fit["dense"], vram_gb, gpus, host_gib=0) if fit
            else llama_fit_ctx(info, w, vram_gb, gpus))
-    return min(info["ctx"], MOE_CTX, cap)
+    # full_ctx — «только полный контекст»: потолок MOE_CTX снят, решает только память карты
+    return min(info["ctx"], cap) if full_ctx else min(info["ctx"], MOE_CTX, cap)
 
 
-def server_ctx(info, vram_gb, gpus=1, cpu_moe=False):
+def server_ctx(info, vram_gb, gpus=1, cpu_moe=False, full=False):
     """
     Контекст, который модель получит на сервере: {"ctx", "moe_layers"}.
 
@@ -1902,7 +1909,7 @@ def server_ctx(info, vram_gb, gpus=1, cpu_moe=False):
               if cpu_moe and offload else 0)
     gpu_weights = info["weights_gib"] - (layers * offload["per_layer_gib"] if layers else 0)
     if info.get("engine") == ENGINE_LLAMACPP and cpu_moe and offload:
-        ctx = moe_ctx(info, vram_gb, gpus)
+        ctx = moe_ctx(info, vram_gb, gpus, full_ctx=full)
     elif info.get("engine") == ENGINE_LLAMACPP:
         ctx = llama_fit_ctx(info, gpu_weights, vram_gb, gpus)
     else:

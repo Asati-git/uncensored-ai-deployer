@@ -46,33 +46,6 @@
 
 <!-- ───────── модель ───────── -->
 <section class="page active" id="page-model">
-  <!-- Пресет по умолчанию: что ставится одной кнопкой здесь и запуском deploy.bat без
-       флагов. Ключи в пресет не входят — они общие, из вкладки «Настройки» (.env). -->
-  <div class="card only-clore" id="preset-card">
-    <h2>Пресет по умолчанию</h2>
-    <p class="muted">Модель и ограничения, которые ставятся одной кнопкой — здесь или запуском
-      <code>deploy.bat</code> без флагов. Ключи Clore, HF и вашего API берутся из вкладки «Настройки».</p>
-    <div class="row filters">
-      <label>Модель<input id="p-model" type="text" placeholder="owner/name или ссылка HF" spellcheck="false"></label>
-      <label>Квант (GGUF-файл)<input id="p-gguf" type="text" placeholder="пусто = подберётся сам" spellcheck="false"></label>
-      <label>Контекст<input id="p-ctx" type="number" min="2048" step="1024" placeholder="пусто = по модели"></label>
-      <label>Цена ≤ $/ч<input id="p-price" type="text" placeholder="пусто = любая"></label>
-      <label>Тип заказа<select id="p-order">
-        <option value="on-demand">on-demand</option>
-        <option value="spot">spot (дешевле, могут перебить)</option>
-      </select></label>
-      <label class="check" title="Только для MoE-моделей на llama.cpp: дешевле сервер, ниже скорость"><input id="p-cpu-moe" type="checkbox"> эксперты в RAM</label>
-    </div>
-    <div id="p-note" class="muted"></div>
-    <div class="row">
-      <button id="btn-p-take" class="ghost" title="Подставить модель, квант, контекст и фильтры серверов, выбранные сейчас на вкладках «Модель» и «Сервер»">Взять текущий выбор</button>
-      <button id="btn-p-save" class="primary">Сохранить пресет</button>
-      <button id="btn-p-clear" class="ghost">Удалить</button>
-      <button id="btn-p-dry" class="ghost">Проверить без аренды</button>
-      <button id="btn-p-deploy" class="primary">Развернуть пресет</button>
-    </div>
-  </div>
-
   <div class="card">
     <h2>Своя ссылка на Hugging Face</h2>
     <p class="muted">Можно вставить полный URL репозитория или просто <code>owner/name</code>.
@@ -274,6 +247,32 @@
 
 <!-- ───────── сервер ───────── -->
 <section class="page" id="page-server">
+  <!-- Пресет по умолчанию: что ставится одной кнопкой здесь и запуском deploy.bat без
+       флагов. Ключи в пресет не входят — они общие, из вкладки «Настройки» (.env). -->
+  <div class="card only-clore" id="preset-card">
+    <h2>Пресет по умолчанию</h2>
+    <p class="muted">Модель и ограничения, которые ставятся одной кнопкой — здесь или запуском
+      <code>deploy.bat</code> без флагов. Ключи Clore, HF и вашего API берутся из вкладки «Настройки».</p>
+    <div class="row filters">
+      <label>Модель<input id="p-model" type="text" placeholder="owner/name или ссылка HF" spellcheck="false"></label>
+      <label>Квант (GGUF-файл)<input id="p-gguf" type="text" placeholder="пусто = подберётся сам" spellcheck="false"></label>
+      <label>Контекст<input id="p-ctx" type="number" min="2048" step="1024" placeholder="пусто = по модели"></label>
+      <label>Цена ≤ $/ч<input id="p-price" type="text" placeholder="пусто = любая"></label>
+      <label>Тип заказа<select id="p-order">
+        <option value="on-demand">on-demand</option>
+        <option value="spot">spot (дешевле, могут перебить)</option>
+      </select></label>
+      <label class="check" title="Только для MoE-моделей на llama.cpp: дешевле сервер, ниже скорость"><input id="p-cpu-moe" type="checkbox"> эксперты в RAM</label>
+    </div>
+    <div id="p-note" class="muted"></div>
+    <div class="row">
+      <button id="btn-p-take" class="ghost" title="Подставить модель, квант, контекст и фильтры серверов, выбранные сейчас на вкладках «Модель» и «Сервер»">Взять текущий выбор</button>
+      <button id="btn-p-save" class="primary">Сохранить пресет</button>
+      <button id="btn-p-clear" class="ghost">Удалить</button>
+      <button id="btn-p-dry" class="ghost">Проверить без аренды</button>
+      <button id="btn-p-deploy" class="primary">Развернуть пресет</button>
+    </div>
+  </div>
   <div class="card">
     <h2>Подбор сервера на Clore.ai</h2>
     <div id="need" class="muted">Сначала выберите модель — требования к VRAM и диску подставятся сами.</div>
@@ -294,6 +293,7 @@
       <label>Сеть ≥ Mbps<input id="f-net" type="number" step="100" min="0" value="200"></label>
       <label>RAM ≥ GB<input id="f-ram" type="number" step="8" min="0" placeholder="пусто = любая"></label>
       <label class="check" title="Только для MoE-моделей на llama.cpp: эксперты лежат в обычной оперативке и считаются на CPU. Карта нужна в разы скромнее, но и скорость падает в разы — замерено 155 ток/с против 24 на одной и той же RTX 3090. Берите, когда модель иначе не влезает вообще"><input id="f-cpu-moe" type="checkbox"> эксперты в RAM (дешевле сервер)</label>
+      <label class="check" title="Весь контекст модели (например 262k), а не 131k, которыми ограничены Strata и «эксперты в RAM». Серверы, куда полный контекст не влезает, скрываются, а деплой ставит ровно его"><input id="f-full-ctx" type="checkbox"> только полный контекст</label>
       <label class="check" title="Volta (V100), Turing, Pascal: vLLM и TabbyAPI на них не стартуют, llama.cpp работает медленно"><input id="f-old-gpu" type="checkbox"> показывать старые GPU</label>
       <button id="btn-offers" class="primary">Найти серверы</button>
     </div>

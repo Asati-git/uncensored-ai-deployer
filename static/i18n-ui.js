@@ -37,7 +37,7 @@ Object.assign(window.I18N_EN.exact, {
   'пресет сохранён — deploy.bat теперь ставит его': 'preset saved — deploy.bat now deploys it',
   'проверка пресета запущена': 'preset check started',
   'деплой пресета запущен — следите за логом': 'preset deploy started — watch the log',
-  'сначала выберите модель ниже': 'pick a model below first',
+  'сначала выберите модель на вкладке «Модель»': 'pick a model on the «Model» tab first',
   'в пресете не указана модель': 'the preset has no model',
   '«Цена ≤ $/ч» в пресете — число, например 0.5': 'The preset «Price ≤ $/h» must be a number, e.g. 0.5',
   '2 · Сервер': '2 · Server',
@@ -363,6 +363,10 @@ Object.assign(window.I18N_EN.exact, {
   'Volta (V100), Turing, Pascal: vLLM и TabbyAPI на них не стартуют, llama.cpp работает медленно':
     'Volta (V100), Turing, Pascal: vLLM and TabbyAPI don\'t start on them, llama.cpp runs slowly',
   'показывать старые GPU': 'show old GPUs',
+  'Весь контекст модели (например 262k), а не 131k, которыми ограничены Strata и «эксперты в RAM». Серверы, куда полный контекст не влезает, скрываются, а деплой ставит ровно его':
+    'The whole model context (e.g. 262k) instead of the 131k that Strata and «experts in RAM» are limited to. Servers that cannot fit the full context are hidden, and the deploy sets exactly that',
+  'только полный контекст': 'full context only',
+  'полный контекст не влезает': 'full context does not fit',
   'Найти серверы': 'Find servers',
   'Цены — в долларах за час. Clore выставляет их за сутки и списывает с баланса в USDC, BTC или CLORE: валюта подбирается автоматически — та, что дешевле по курсу и на которой есть средства.':
     'Prices are in dollars per hour. Clore lists them per day and charges the balance in USDC, BTC or CLORE: the currency is chosen automatically — the one that is cheaper at the current rate and has funds.',

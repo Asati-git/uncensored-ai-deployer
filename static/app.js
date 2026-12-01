@@ -687,7 +687,7 @@ function offerMatches(query, o) {
 function offersSig() {
   return JSON.stringify([state.provider, state.model?.repo_id, state.gguf_file, state.model?.ctx, $('order-type').value, $('f-vram').value,
     $('f-disk').value, $('f-net').value, $('f-ram').value, $('f-price').value.trim(),
-    Boolean($('f-old-gpu')?.checked), cpuMoeOn(), $('f-sort').value]);
+    Boolean($('f-old-gpu')?.checked), cpuMoeOn(), $('f-sort').value, fullCtxOn()]);
 }
 
 // Сколько VRAM нужно модели с текущим квантом и режимом
@@ -701,7 +701,7 @@ const vramShort = (o) => Boolean(state.model) && (o.ctx_est !== undefined ? o.ct
 // в 32 ГБ получает ≈110k из 262k, остальное место съедают веса.
 function ctxOnServer(o, plain) {
   if (o.ctx_est === undefined || !state.model) return '';
-  const full = state.model.ctx;
+  const full = fullCtxOn() ? fullCtx() : state.model.ctx;
   // Такая же карта с этой моделью уже арендовалась — замер из журнала аренд вместо оценки
   const m = o.measured;
   if (m && m.ctx) {
@@ -921,6 +921,11 @@ function strataNeeds() {
   return o?.strata || m?.strata_needs || null;
 }
 
+// «Только полный контекст»: потолок 131k у Strata и «экспертов в RAM» снят, в списке —
+// только серверы, куда весь контекст модели влезает
+function fullCtxOn() { return Boolean($('f-full-ctx')?.checked && state.model); }
+function fullCtx() { return state.model ? (state.model.ctx_max || state.model.ctx) : 0; }
+
 function cpuMoeOn() {
   const box = $('f-cpu-moe');
   return Boolean(box && box.checked && state.model?.cpu_moe);
@@ -986,7 +991,8 @@ async function loadOffers() {
     // по модели, кванту и контексту сервер считает, сколько контекста войдёт на каждую карту
     if (state.model) {
       q.set('model', state.model.repo_id);
-      q.set('mctx', String(state.model.ctx || ''));
+      q.set('mctx', String((fullCtxOn() ? fullCtx() : state.model.ctx) || ''));
+      if (fullCtxOn()) q.set('full_ctx', '1');
       q.set('gguf', state.gguf_file || '');
     }
     if (price) q.set('max_price', price);
@@ -1065,7 +1071,8 @@ async function startDeploy(dryRun) {
     await api('/api/deploy', {
       provider: state.provider,
       model: state.model.repo_id,
-      ctx: $('model-ctx').value || state.model.ctx,
+      ctx: fullCtxOn() ? fullCtx() : ($('model-ctx').value || state.model.ctx),
+      full_ctx: fullCtxOn(),
       server_ids: state.offers.map((o) => o.id),
       order_type: $('order-type').value,
       sort: $('f-sort').value,
@@ -1850,6 +1857,11 @@ $('btn-claude-cli').onclick = (e) => claudeTo('cli', 'clore', $('clore-claude'),
 $('btn-claude-desktop').onclick = (e) => claudeTo('desktop', 'clore', $('clore-claude'), e.target);
 $('btn-offers').onclick = loadOffers;
 $('f-cpu-moe').onchange = () => { applyNeed(); loadOffers(); };
+$('f-full-ctx').checked = localStorage.getItem('fullCtx') === '1';
+$('f-full-ctx').onchange = () => {
+  localStorage.setItem('fullCtx', $('f-full-ctx').checked ? '1' : '');
+  if (state.model) loadOffers();
+};
 $('f-sort').value = localStorage.getItem('offersSort') === 'price' ? 'price' : 'value';
 $('f-sort').onchange = () => { localStorage.setItem('offersSort', $('f-sort').value); if (state.offersData) loadOffers(); };
 // Фильтр применяется к уже загруженному списку — поэтому мгновенно и без запроса к Clore
@@ -1940,7 +1952,7 @@ if ($('job-pill')) {
 // Хранится на сервере (preset.json рядом с .env), а не в браузере: deploy.bat без флагов
 // разворачивает именно его. Поля, которых нет в форме пресета (площадка, фильтры серверов),
 // приходят из «Взять текущий выбор» и живут в state.presetExtra.
-const PRESET_EXTRA = ['provider', 'currency', 'gpu_filter', 'min_net', 'min_ram', 'old_gpu', 'sort', 'image', 'engine'];
+const PRESET_EXTRA = ['provider', 'currency', 'full_ctx', 'gpu_filter', 'min_net', 'min_ram', 'old_gpu', 'sort', 'image', 'engine'];
 
 function fillPreset(p) {
   p = p || {};
@@ -1963,6 +1975,7 @@ function renderPresetNote(head) {
   if (x.min_net !== undefined) parts.push(`сеть ≥ ${esc(x.min_net)} Mbps`);
   if (x.min_ram) parts.push(`RAM ≥ ${esc(x.min_ram)} GB`);
   if (x.old_gpu) parts.push('старые GPU разрешены');
+  if (x.full_ctx) parts.push('только полный контекст');
   if (x.sort) parts.push(x.sort === 'price' ? 'сначала дешёвые' : 'по цене/скорости');
   if (x.image) parts.push(`образ ${esc(x.image)}`);
   $('p-note').innerHTML = `Пресет: ${esc(head)}${parts.length ? ' · ' + parts.join(' · ') : ''}`;
@@ -1995,11 +2008,12 @@ async function savePreset(quiet) {
 }
 
 $('btn-p-take').onclick = () => {
-  if (!state.model) return toast('сначала выберите модель ниже', true);
+  if (!state.model) return toast('сначала выберите модель на вкладке «Модель»', true);
   const price = priceValue();
   $('p-model').value = state.model.repo_id;
   $('p-gguf').value = state.gguf_file || '';
-  $('p-ctx').value = $('model-ctx').value || '';
+  // полный контекст деплой возьмёт сам (у модели), урезанное значение тут бы ему мешало
+  $('p-ctx').value = fullCtxOn() ? '' : ($('model-ctx').value || '');
   if (price && !Number.isNaN(price)) $('p-price').value = price;
   $('p-order').value = $('order-type').value;
   $('p-cpu-moe').checked = cpuMoeOn();
@@ -2009,6 +2023,7 @@ $('btn-p-take').onclick = () => {
     min_net: $('f-net').value,
     min_ram: $('f-ram').value,
     old_gpu: Boolean($('f-old-gpu')?.checked),
+    full_ctx: fullCtxOn(),
     sort: $('f-sort').value,
     image: $('d-image').value.trim(),
     // движок из карточки: Strata или llama.cpp для моделей, которые умеет Strata

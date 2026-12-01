@@ -437,6 +437,9 @@ def api_get(path, q):
         bal_usd = sum(a * rates.get(c, 0) for c, a in deploy.wallet_balances(clore).items())
         hidden = {}   # сколько серверов отсеял каждый фильтр — показываем под списком
         cpu_moe = (q.get("cpu_moe") or [""])[0] == "1"
+        # «Только полный контекст»: снять потолки Strata и «экспертов в RAM» (131k) и скрыть
+        # серверы, на которые весь контекст модели не влезает
+        full_ctx = (q.get("full_ctx") or [""])[0] == "1"
         # Модель (из кэша карточки): по ней считаются контекст на каждом сервере и то,
         # какая часть экспертов при выгрузке останется на картах
         ref, info = (q.get("model") or [""])[0], None
@@ -473,7 +476,8 @@ def api_get(path, q):
             sort=(q.get("sort") or ["value"])[0] if (q.get("sort") or [""])[0] in ("value", "price") else "value",
             balance_usd=bal_usd or None,
             hidden=hidden,
-            moe_fit=(hfmodels.moe_fit(info, info["weights_gib"], min(info["ctx"], hfmodels.MOE_CTX))
+            moe_fit=(hfmodels.moe_fit(info, info["weights_gib"],
+                                      info["ctx"] if full_ctx else min(info["ctx"], hfmodels.MOE_CTX))
                      if cpu_moe and info else None),
             limit=int(num("limit", 30)))
         # Какой контекст модель получит на каждом сервере — та же оценка, что у деплоя.
@@ -487,11 +491,11 @@ def api_get(path, q):
                     # Strata работает на одной карте: меньше требования — модель не поднимется
                     card = (o.get("vram_gb") or 0) / max(o.get("gpu_count") or 1, 1)
                     need = hfmodels.strata_needs(info)["vram_gib"]
-                    o["ctx_est"] = (min(info.get("ctx") or hfmodels.STRATA_CTX, hfmodels.STRATA_CTX)
-                                    if card >= need else 0)
+                    o["ctx_est"] = hfmodels.strata_ctx(info, full_ctx) if card >= need else 0
                 else:
                     o["ctx_est"] = hfmodels.server_ctx(info, o.get("vram_gb") or 0,
-                                                       o.get("gpu_count") or 1, cpu_moe)["ctx"]
+                                                       o.get("gpu_count") or 1, cpu_moe,
+                                                       full=full_ctx)["ctx"]
                 # та же карта (и их число) с той же моделью уже арендовалась — показываем
                 # не оценку, а замер из журнала аренд
                 m = history.measured(o.get("gpu"), o.get("gpu_count"), info.get("repo_id"),
@@ -499,8 +503,14 @@ def api_get(path, q):
                                      ctx_model=None if strata else info.get("ctx"),
                                      cpu_moe=None if strata else cpu_moe,
                                      engine=hfmodels.ENGINE_STRATA if strata else info.get("engine"))
-                if m:
+                # замер прошлой аренды с урезанным контекстом про полный ничего не говорит
+                if m and not (full_ctx and (m.get("ctx") or 0) < (info.get("ctx") or 0)):
                     o["measured"] = m
+            if full_ctx and info.get("ctx"):
+                keep = [o for o in offers if (o.get("ctx_est") or 0) >= info["ctx"]]
+                if len(keep) < len(offers):
+                    hidden["полный контекст не влезает"] = len(offers) - len(keep)
+                offers = keep
         return {"balance_usd": round(bal_usd, 2),
                 "max_hourly_usd": round(bal_usd, 2) if bal_usd else 0,
                 "hidden": hidden,
@@ -686,6 +696,8 @@ def api_post(path, body):
             "engine": body.get("engine") if body.get("engine") in ("strata", "llamacpp") else None,
             # эксперты MoE в оперативке: дешевле сервер ценой части скорости
             "cpu_moe": bool(body.get("cpu_moe")),
+            # «только полный контекст»: без потолка 131k и только серверы, куда он влезает
+            "full_ctx": bool(body.get("full_ctx")),
             # параллельная установка на всех выбранных серверах: остаётся самый быстрый
             "race": bool(body.get("race")),
             # порядок автоподбора — тот же, что в списке серверов
