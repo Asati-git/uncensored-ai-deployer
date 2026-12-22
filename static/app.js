@@ -18,7 +18,7 @@ const OFFERS_SHOWN = 30;
 // Сколько серверов можно поставить в очередь аренды. Деплой пробует их по порядку:
 // не поднялся первый — берётся следующий. Предел тот же, что в deploy.py.
 const MAX_PICK = 10;
-const TOP_KINDS = { uncensored: 'uncensored', top: 'top', eco: 'eco' };
+const TOP_KINDS = { uncensored: 'uncensored', top: 'top', eco: 'eco', niche: 'niche' };
 const state = { model: null, offers: [], env: null, polling: null, period: 'uncensored', gguf_file: '',
   // где запускать: 'clore' — аренда сервера, 'pc' — этот компьютер. Запоминаем между сессиями
   // ссылка /#pc открывает сразу режим ПК — удобно для закладки
@@ -67,6 +67,13 @@ function setProvider(id) {
 }
 
 const PERIOD_NOTE = {
+  niche: 'Где узкая модель обгоняет GPT, Claude и Gemini или равна им за 1/10–1/100 цены: когда ' +
+       'результат — не текст, когда нужна скорость на большом потоке и когда есть своя разметка. ' +
+       'Группы с кнопкой «Выбрать» — чат-модели, их этот софт разворачивает как обычно; у остальных ' +
+       'вместо кнопки написано, чем их запускают. <b>Где узкие не нужны:</b> право (в том числе ' +
+       'российское — ценность КонсультантПлюс и Гаранта в базах), медицинские тексты, финансовая ' +
+       'аналитика, налоги, агентный кодинг, математика, рукописный текст и голосовые агенты — там ' +
+       'лучше общие модели. Цифры — из независимых лидербордов на 01.12.2026, часть — заявки авторов.',
   eco: 'Небольшие модели для домашнего ПК, разложенные по объёму видеопамяти: от ноутбука без ' +
        'видеокарты до одной карты на 24 ГБ. У каждой базы — расцензуренная сборка и, где она есть, ' +
        'обычная от проверенного квантователя. Чем меньше модель, тем хуже она держит длинные ' +
@@ -357,9 +364,18 @@ function topModel(m) {
       ${m.gated ? '<span class="badge gated">gated</span>' : ''}</div>
     <div class="meta">${m.base ? esc(m.base) + ' · ' : ''}${metricLine(m, 'top')}</div>
     <div class="why">${esc(m.why)}</div>
+    ${m.run ? `<div class="why"><b>Запуск:</b> ${esc(m.run)}</div>` : ''}
     <div class="variants"></div>`;
   const vbox = box.querySelector('.variants');
   m.variants.forEach((v) => {
+    if (m.run) {
+      // не чат-модель: только ссылка на карточку, выбирать для деплоя нечего
+      const row = el('div', 'variant');
+      row.innerHTML = `<code class="repo">${esc(v.repo_id)}</code>
+        <a class="muted" href="${esc(v.url)}" target="_blank" rel="noreferrer">HF ↗</a>`;
+      vbox.appendChild(row);
+      return;
+    }
     const wrap = el('div', 'vwrap');
     const row = el('div', 'variant');
     row.innerHTML = `<span class="badge ${esc(v.format)}">${esc(v.format)}</span>
@@ -1524,7 +1540,7 @@ async function scanPc() {
     const seen = new Set();
     const items = [];
     lists.forEach((l) => l.families.forEach((fam) => fam.models.forEach((m) => m.variants.forEach((v) => {
-      if (v.format !== 'gguf' || seen.has(v.repo_id)) return;
+      if (m.run || v.format !== 'gguf' || seen.has(v.repo_id)) return;
       seen.add(v.repo_id);
       items.push({ title: m.title, repo: v.repo_id });
     }))));

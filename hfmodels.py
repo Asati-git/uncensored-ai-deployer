@@ -935,7 +935,271 @@ STRATA_TOP = {
 TOP_CODING.insert(0, STRATA_TOP)
 TOP_UNCENSORED.insert(0, STRATA_TOP)
 
-TOP_LISTS = {"top": TOP_CODING, "uncensored": TOP_UNCENSORED, "eco": TOP_ECONOMY}
+# «Нишевые модели»: где узкая модель обгоняет фронтир или равна ему за 1/10–1/100 цены.
+# Источник — ресерч 2026-12-01 по независимым лидербордам (CREF, TabArena, MTEB, Open ASR,
+# Artificial Analysis, WMT26, OmniDocBench, ParseBench, Vals); часть цифр — самоотчёты
+# авторов. Модель с полем «run» этим софтом не разворачивается (не чат): в карточке вместо
+# кнопки — чем её запускают. Остальные — обычные чат-модели для llama.cpp/vLLM.
+_RUN_EMB = ("Не чат-модель: нужен сервер эмбеддингов — vLLM с --task embed (score для "
+            "реранкера), Text Embeddings Inference или sentence-transformers.")
+_RUN_AUDIO = "Не чат-модель: запускается своим пакетом (ссылка на HF), на одной карте или CPU."
+_RUN_PY = "Не чат-модель: Python-пакет из карточки на HF, запускается на одной карте или CPU."
+TOP_NICHE = [
+    {
+        "family": "🌐 Перевод",
+        "tier": "паритет, в разы дешевле",
+        "why": "WMT26 (оценки людей): дообученные модели на ~9B по среднему рангу выше GPT 5.5, "
+               "абсолютный лидер — системы на Gemini; Google Translate сильно отстаёт. Лучшая из "
+               "WMT26 (Lumen) на Hugging Face не выложена — здесь Tencent Hy-MT3 той же весовой "
+               "категории. Цифры Hy-MT3 — заявки самой Tencent.",
+        "models": [
+            {"title": "Hy-MT3 7B", "tier": "рекомендуем",
+             "base": "Tencent, плотная 7B, 33 языка, 11.2026",
+             "why": "Только перевод: «Translate to Russian: …». 4.8 ГиБ весов — одна карта от 12 ГБ "
+                    "или домашний ПК. Для потока документов в разы дешевле фронтира.",
+             "variants": ["tencent/Hy-MT3-7B-GGUF"]},
+            {"title": "Hy-MT3 30B-A3B", "tier": "качество",
+             "base": "Tencent, MoE 30B/3B актив.",
+             "why": "Крупнее и точнее 7B при той же скорости (активны 3B). 18 ГиБ весов — карта "
+                    "от 24 ГБ или эксперты в RAM.",
+             "variants": ["tencent/Hy-MT3-30B-A3B-GGUF"]},
+            {"title": "Hy-MT3 1.8B", "tier": "лёгкая",
+             "base": "Tencent, плотная 1.8B",
+             "why": "1.3 ГиБ — идёт на ноутбуке без видеокарты; качество ниже 7B.",
+             "variants": ["tencent/Hy-MT3-1.8B-GGUF"]},
+        ],
+    },
+    {
+        "family": "📄 Печатные PDF и сканы → Markdown",
+        "tier": "узкие лучше",
+        "why": "OmniDocBench v1.6: PaddleOCR-VL-1.6 96.3, GLM-OCR 95.2 против Gemini 3 Pro 92.9 и "
+               "GPT-5.2 86.6 (фронтир прошлого поколения) — модели на ~1B, меньше $1 за 1000 "
+               "страниц на своей карте. Рукопись, извлечение полей и вопросы по документу "
+               "фронтир делает лучше. Ставятся на vLLM, картинки — в запросе (image_url); "
+               "на аренде этим софтом пока не проверялись.",
+        "models": [
+            {"title": "GLM-OCR", "tier": "рекомендуем", "base": "Z.ai, 0.9B, MIT",
+             "why": "Самая скачиваемая OCR-модель (2.4 млн за месяц): таблицы, формулы, "
+                    "многоколоночная вёрстка. Хватит карты на 12 ГБ.",
+             "variants": ["zai-org/GLM-OCR"]},
+            {"title": "PaddleOCR-VL-1.6", "tier": "рекомендуем", "base": "Baidu, 0.9B, Apache-2.0",
+             "why": "Лучше всех открытых на русском в MDPBench (75.1 — выше Claude Sonnet 4.6 и "
+                    "GPT-5.2). Самая лёгкая: ~5 ГБ видеопамяти.",
+             "variants": ["PaddlePaddle/PaddleOCR-VL-1.6"]},
+            {"title": "OCRia-1", "tier": "корпоративные документы", "base": "LlamaIndex, 4B",
+             "why": "ParseBench 2: 85.24 против Gemini 4 argon 85.33 — паритет на отчётах с "
+                    "таблицами (бенчмарк и модель — оба от LlamaIndex).",
+             "variants": ["llamaindex/OCRia-1"]},
+        ],
+    },
+    {
+        "family": "💰 Финансовый агент",
+        "tier": "почти паритет за 1/100 цены",
+        "why": "Vals Finance Agent v2: Ling-3.0-flash-Fin 54.9% против лидера Gemini 4 Argon "
+               "65.4% — при цене задачи $0.04 против $4.38; базовая модель без дообучения — 30.3%. "
+               "В аналитике, налогах и тональности новостей лидируют общие модели.",
+        "models": [
+            {"title": "Ling-3.0-flash-Fin", "tier": "рекомендуем",
+             "base": "inclusionAI (Ant), MoE 124B/5.1B актив., MIT",
+             "why": "72–77 ГиБ весов: одна карта 80–96 ГБ, несколько карт или эксперты в RAM "
+                    "(дешевле, медленнее).",
+             "variants": ["bartowski/Ling-3.0-flash-Fin-GGUF", "vultr/Ling-3.0-flash-Fin-GGUF"]},
+        ],
+    },
+    {
+        "family": "🩺 Медицина (текст и снимки)",
+        "tier": "общие лучше — берите для локальности",
+        "why": "По тексту лидируют Claude, Gemini и GPT (HealthBench, Vals MedScribe). MedGemma "
+               "нужна, когда данные нельзя отдавать наружу: отчёт анализа → JSON (F1 91), снимки. "
+               "Не для клиники без дообучения — так пишет сама Google. Репозитории закрытые: "
+               "примите условия на странице модели и задайте HF_TOKEN.",
+        "models": [
+            {"title": "MedGemma 27B (текст)", "tier": "локально", "base": "Google, плотная 27B",
+             "why": "50 ГиБ в bf16 — карта от 80 ГБ.",
+             "variants": ["google/medgemma-27b-text-it"]},
+            {"title": "MedGemma 1.5 4B", "tier": "лёгкая", "base": "Google, 4B, текст + снимки",
+             "why": "Рентген, дерматология, гистология; 8 ГиБ — карта от 12 ГБ.",
+             "variants": ["google/medgemma-1.5-4b-it"]},
+        ],
+    },
+    {
+        "family": "🛡 Кибербезопасность и модерация",
+        "tier": "паритет, локально",
+        "why": "Foundation-Sec-8B на задачах CTI — на уровне GPT-5-nano; Qwen3Guard — лучший "
+               "открытый фильтр по F1 (0.756), но качество модерации сильно скачет от бенчмарка. "
+               "Ценность — в локальности и цене на большом потоке.",
+        "models": [
+            {"title": "Foundation-Sec-8B Instruct", "tier": "рекомендуем",
+             "base": "Cisco, Llama 3.1 8B, Apache-2.0",
+             "why": "Разбор угроз, CVE, логов SOC. Карта от 24 ГБ (bf16).",
+             "variants": ["fdtn-ai/Foundation-Sec-8B-Instruct"]},
+            {"title": "Qwen3Guard-Gen-8B", "tier": "модерация", "base": "Qwen, 8B, Apache-2.0",
+             "why": "Классифицирует запрос и ответ: безопасно / спорно / опасно, с категорией.",
+             "variants": ["Qwen/Qwen3Guard-Gen-8B"]},
+        ],
+    },
+    {
+        "family": "∑ Формальная математика (Lean)",
+        "tier": "единственная живая узкая",
+        "why": "Неформальную математику узкие модели проиграли общим. В Lean жива одна: "
+               "Leanstral 1.5 — 588 из 672 задач PutnamBench и 100% miniF2F. Общие модели в "
+               "агентной обвязке закрыли PutnamBench целиком, но дороже.",
+        "models": [
+            {"title": "Leanstral 1.5", "tier": "рекомендуем",
+             "base": "Mistral, MoE 119B/6B актив., Apache-2.0",
+             "why": "67 ГиБ — карта 80–96 ГБ или эксперты в RAM.",
+             "variants": ["GZGavinZhao/Leanstral-1.5-119B-A6B-GGUF"]},
+        ],
+    },
+    {
+        "family": "🔎 Поиск по своим документам (эмбеддинги и реранкеры)",
+        "tier": "узкие лучше",
+        "why": "MTEB: открытые модели на 0.3–0.6B ищут лучше OpenAI text-embedding-3-large "
+               "(62–71 против 59.3); реранкеры не хуже LLM при задержке в 5–20 раз ниже. Для "
+               "юристов и любой базы документов: фронтир + свой поиск — лучше узкой «юр-LLM».",
+        "models": [
+            {"title": "Qwen3-Embedding-0.6B", "tier": "эмбеддинги", "base": "Qwen, 0.6B, Apache-2.0",
+             "why": "Многоязычный поиск, 5.7 млн скачиваний за месяц.",
+             "variants": ["Qwen/Qwen3-Embedding-0.6B"], "run": _RUN_EMB},
+            {"title": "harrier-oss-v1-0.6b", "tier": "эмбеддинги", "base": "Microsoft, 0.6B, MIT",
+             "why": "MTEB Multilingual 69.0 — выше gemini-embedding-001 (68.4).",
+             "variants": ["microsoft/harrier-oss-v1-0.6b"], "run": _RUN_EMB},
+            {"title": "FRIDA и Giga-Embeddings (русский)", "tier": "русский",
+             "base": "ai-forever / ai-sage, MIT",
+             "why": "MTEB rus: Giga-Embeddings 75.0, FRIDA 71.0 — лучше многоязычных на русском.",
+             "variants": ["ai-forever/FRIDA", "ai-sage/Giga-Embeddings-instruct"], "run": _RUN_EMB},
+            {"title": "bge-m3", "tier": "проверенная", "base": "BAAI, 0.6B, MIT",
+             "why": "Стандарт RAG: 37.6 млн скачиваний за месяц, плотный + разреженный поиск.",
+             "variants": ["BAAI/bge-m3"], "run": _RUN_EMB},
+            {"title": "Реранкеры: zerank-2, Qwen3-Reranker-4B, bge-reranker-v2-m3", "tier": "реранкеры",
+             "base": "Apache-2.0",
+             "why": "Переставляют найденное по смыслу: zerank-2 — ELO 1638 при 265 мс (Cohere 4 Pro — "
+                    "1629 при 614 мс).",
+             "variants": ["zeroentropy/zerank-2-reranker", "Qwen/Qwen3-Reranker-4B",
+                          "BAAI/bge-reranker-v2-m3"], "run": _RUN_EMB},
+        ],
+    },
+    {
+        "family": "🎙 Речь: распознавание, синтез, кто говорит",
+        "tier": "узкие лучше",
+        "why": "Open ASR Leaderboard: Qwen3-ASR-1.7B — 6.15% ошибок против 6.80% у "
+               "gpt-transcribe. На русском GigaAM примерно втрое точнее Whisper (таблицы Сбера). "
+               "Синтез: Kokoro в 23 раза дешевле OpenAI TTS-1. Разделение говорящих и длинное "
+               "аудио фронтир не тянет. Голосовые агенты (речь-в-речь) — наоборот, у общих.",
+        "models": [
+            {"title": "Qwen3-ASR-1.7B", "tier": "распознавание", "base": "Qwen, Apache-2.0",
+             "why": "Лучшая открытая по Open ASR Leaderboard, 52 языка.",
+             "variants": ["Qwen/Qwen3-ASR-1.7B"], "run": _RUN_AUDIO},
+            {"title": "GigaAM и T-one (русский)", "tier": "русский", "base": "Сбер (MIT) / Т-Банк (Apache-2.0)",
+             "why": "GigaAM: 6% ошибок на 9 русских наборах против 16% у Whisper large-v3; T-one — "
+                    "колл-центры, 71M.",
+             "variants": ["ai-sage/GigaAM-v3", "t-tech/T-one"], "run": _RUN_AUDIO},
+            {"title": "Parakeet TDT 0.6B v3", "tier": "скорость", "base": "NVIDIA, CC-BY-4.0",
+             "why": "Транскрибирует в тысячи раз быстрее реального времени, 25 языков.",
+             "variants": ["nvidia/parakeet-tdt-0.6b-v3"], "run": _RUN_AUDIO},
+            {"title": "Синтез: Kokoro, Chatterbox", "tier": "синтез", "base": "Apache-2.0 / MIT",
+             "why": "Коммерчески свободные. Kokoro — 82M, 13.9 млн скачиваний; Chatterbox — клонирование голоса.",
+             "variants": ["hexgrad/Kokoro-82M", "ResembleAI/chatterbox"], "run": _RUN_AUDIO},
+            {"title": "pyannote community-1", "tier": "кто говорит",
+             "base": "pyannote, диаризация",
+             "why": "Делит запись по говорящим; 4.8 млн скачиваний за месяц.",
+             "variants": ["pyannote/speaker-diarization-community-1"], "run": _RUN_AUDIO},
+        ],
+    },
+    {
+        "family": "📈 Прогноз временных рядов",
+        "tier": "узкие лучше",
+        "why": "CREF (живой лидерборд AWS, без утечек): даже худшая из моделей временных рядов "
+               "(0.418) точнее лучшей связки с LLM (0.390); Chronos-2 — 0.530 против 0.368 у "
+               "Claude Opus 4.6. Продажи, нагрузка, спрос — без обучения на своих данных.",
+        "models": [
+            {"title": "Chronos-2", "tier": "рекомендуем", "base": "Amazon, Apache-2.0",
+             "why": "11 млн скачиваний за месяц, учитывает внешние признаки.",
+             "variants": ["amazon/chronos-2"], "run": _RUN_PY},
+            {"title": "TimesFM 2.5, Toto, TiRex", "tier": "альтернативы", "base": "Google / Datadog / NX-AI",
+             "why": "На CREF 0.514–0.526 — рядом с Chronos-2.",
+             "variants": ["google/timesfm-2.5-200m-pytorch", "Datadog/Toto-Open-Base-1.0", "NX-AI/TiRex"],
+             "run": _RUN_PY},
+        ],
+    },
+    {
+        "family": "🧮 Табличные данные: скоринг, классификация",
+        "tier": "узкие лучше",
+        "why": "TabArena: табличные модели без настройки (Elo 1800–2070) обходят настроенный "
+               "ансамбль CatBoost (1424) и обучаются ~в 1500 раз быстрее. LLM тут не участвуют.",
+        "models": [
+            {"title": "TabPFN-3.5", "tier": "точность", "base": "Prior Labs — некоммерческая лицензия",
+             "why": "Elo 1903. Для бизнеса нужна платная лицензия.",
+             "variants": ["Prior-Labs/tabpfn_3_5"], "run": _RUN_PY},
+            {"title": "Mitra", "tier": "для бизнеса", "base": "Amazon, Apache-2.0",
+             "why": "Коммерчески свободная, ставится через AutoGluon.",
+             "variants": ["autogluon/mitra-classifier"], "run": _RUN_PY},
+        ],
+    },
+    {
+        "family": "👁 Компьютерное зрение",
+        "tier": "узкие лучше в разы",
+        "why": "SAM 3 выделяет объекты по описанию: 54.1 против 13.0 у Gemini 2.5. Глубина по фото: "
+               "Depth Anything 3 — 0.88 против <0.4 у GPT-5. Детекторы с разметкой: ~60 AP за "
+               "2–10 мс против 22–26 у Gemini 3 Pro.",
+        "models": [
+            {"title": "SAM 3", "tier": "сегментация", "base": "Meta",
+             "why": "1.65 млн скачиваний за месяц; 3.1 — ~в 7 раз быстрее.",
+             "variants": ["facebook/sam3"], "run": _RUN_PY},
+            {"title": "Depth Anything 3", "tier": "глубина", "base": "некоммерческая лицензия (Large)",
+             "why": "Карта глубины и 3D-геометрия по одному фото.",
+             "variants": ["depth-anything/DA3-LARGE"], "run": _RUN_PY},
+            {"title": "RF-DETR", "tier": "детекция", "base": "Roboflow, Apache-2.0",
+             "why": "Дообучается на своей разметке; YOLO — под AGPL.",
+             "variants": ["Roboflow/rf-detr-large"], "run": _RUN_PY},
+        ],
+    },
+    {
+        "family": "🎬 Видео и 3D",
+        "tier": "узкие лучше",
+        "why": "Artificial Analysis: открытая MiniMax H3 — 1165 Elo против 965 у Veo 3.1 и "
+               "дешевле. Меши 3D общие модели не делают вовсе.",
+        "models": [
+            {"title": "MiniMax H3", "tier": "видео", "base": "MiniMax, открытые веса",
+             "why": "Текст/картинка → видео; запускается через ComfyUI или diffusers.",
+             "variants": ["MiniMaxAI/MiniMax-H3"], "run": _RUN_PY},
+            {"title": "TRELLIS.2", "tier": "3D", "base": "Microsoft, 4B",
+             "why": "Картинка → 3D-модель; 2.4 млн скачиваний за месяц.",
+             "variants": ["microsoft/TRELLIS.2-4B"], "run": _RUN_PY},
+        ],
+    },
+    {
+        "family": "🔒 Персональные данные и классификаторы",
+        "tier": "узкие лучше",
+        "why": "Дообученный ModernBERT точнее GPT-5 без примеров (0.85 против 0.80) и в 20–90 раз "
+               "быстрее. OpenAI сама выпустила узкий фильтр персональных данных.",
+        "models": [
+            {"title": "openai/privacy-filter", "tier": "PII", "base": "OpenAI, Apache-2.0",
+             "why": "Находит и вычищает персональные данные, 50M активных параметров.",
+             "variants": ["openai/privacy-filter"], "run": _RUN_PY},
+            {"title": "GLiNER2", "tier": "извлечение", "base": "Fastino, Apache-2.0",
+             "why": "Сущности и поля по списку меток без обучения.",
+             "variants": ["fastino/gliner2-base-v1"], "run": _RUN_PY},
+            {"title": "ModernBERT", "tier": "свой классификатор", "base": "Answer.AI, Apache-2.0",
+             "why": "База для дообучения на своей разметке: спам, фишинг, тематики.",
+             "variants": ["answerdotai/ModernBERT-base"], "run": _RUN_PY},
+        ],
+    },
+    {
+        "family": "🧬 Наука",
+        "tier": "только узкие",
+        "why": "Структуры белков, ML-потенциалы материалов, погода — LLM этих задач не решают. "
+               "ИИ-прогнозы погоды в работе у NOAA и ECMWF. AlphaFold 3 и модели погоды на Hugging "
+               "Face не выложены; Boltz-2 (MIT) ставится из GitHub.",
+        "models": [
+            {"title": "ESM-2 650M", "tier": "белки", "base": "Meta, MIT",
+             "why": "Эмбеддинги и свойства белков по последовательности; 2.3 млн скачиваний за месяц.",
+             "variants": ["facebook/esm2_t33_650M_UR50D"], "run": _RUN_PY},
+        ],
+    },
+]
+
+TOP_LISTS = {"top": TOP_CODING, "uncensored": TOP_UNCENSORED, "eco": TOP_ECONOMY, "niche": TOP_NICHE}
 DEFAULT_TOP = "uncensored"
 
 
@@ -1004,6 +1268,8 @@ def top_coding(fmt=None, token=None, limit=None, kind=DEFAULT_TOP):
             models.append({
                 "title": entry["title"], "tier": entry["tier"], "why": entry["why"],
                 "base": entry.get("base", ""), "variants": variants,
+                # не чат-модель: этим софтом не разворачивается, в UI — чем её запускать
+                "run": entry.get("run"),
                 "repo_id": head["repo_id"], "url": head["url"],
                 "downloads": head["downloads"], "downloads_all": head["downloads_all"],
                 "likes": max(v["likes"] for v in variants),

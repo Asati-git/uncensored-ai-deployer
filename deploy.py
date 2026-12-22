@@ -1162,6 +1162,19 @@ TPS_OVERHEAD_DC = 0.002  # у серверных карт на HBM (A100/H100/B2
 RAM_CHANNEL_GBS = 25.6   # один канал DDR4-3200, ГБ/с
 RAM_EFF = 0.35           # доля, которую реально выжимает llama.cpp на экспертах в RAM
 HOST_SHARE_MIN = 0.25    # даже на 1/8 хоста соседи редко грузят память все разом
+# Эксперты в RAM считает процессор, и на малой доле хоста упор не в память, а в потоки.
+# Замер 2026-12-01 (Qwen3.6-35B Q4, 24–33 слоя экспертов в RAM): Xeon W-2102, 2 потока —
+# 19.6 ток/с при прогнозе 44; Ryzen 5 3600, 4 потока — 40; EPYC 9124 (Zen 4, DDR5),
+# 2 потока — 44; EPYC 7B13, 15 потоков — 57. Поток DDR4-поколения прокачивает ~5 ГБ/с
+# экспертов, Zen 4/5 и Xeon 4–6 поколений с DDR5 — вдвое больше.
+CPU_THREAD_GBS = 5.0
+CPU_THREAD_GBS_DDR5 = 10.0
+# Двухканальный десктоп память с соседом почти не делит (его половина — это ядра, а не
+# каналы) и выжимает из неё больше серверного: Ryzen 5 3600 на половине хоста отдал
+# экспертам 22 ГБ/с из 51 — по серверной формуле (0.35 × доля) выходило 9.
+RAM_EFF_DESKTOP = 0.45
+_DDR5_CPU = re.compile(r"epyc\s+9\d\d[45]|ryzen.*\b[79]\d\d\d|xeon.*(platinum|gold|silver|bronze)\s+[4-6]\d\d\d"
+                       r"|core.*ultra|i[3579]-1[2-4]\d\d\d", re.I)
 # Откалибровано по живым замерам: 4× RTX 5080 + Qwen3.8-27B Q8 — 30 ток/с (оценка 28);
 # GTX 1660 S + Qwen2.5-0.5B Q4 — 280 ток/с (оценка 277); RTX 5090 + Qwen3.8-Flash-Next
 # с экспертами в 8-канальной RAM — 37 ток/с (оценка ~37).
@@ -1246,6 +1259,28 @@ def ram_layout(brief):
     return channels, per_channel
 
 
+def engine_threads(brief):
+    """
+    Сколько потоков возьмёт llama.cpp на этом сервере — то же правило, что в шаблоне запуска
+    (onstart_llamacpp.sh): доля хоста от 8 ядер — половина, меньше — на пару ядер меньше квоты
+    (квота контейнера обычно на ядро ниже заявленной). None — площадка ядра не сообщила.
+    """
+    thr = brief.get("cpu_threads") or 0
+    if not thr:
+        return None
+    eff = thr * min(max(brief.get("host_share") or 1.0, 0.0), 1.0)
+    return max(int(eff - 1) // 2 if eff >= 8 else int(eff) - 2, 1)
+
+
+def cpu_expert_gbs(brief):
+    """Сколько ГБ/с экспертов прокачают потоки движка. None — неизвестно, не ограничиваем."""
+    t = engine_threads(brief)
+    if not t:
+        return None
+    per = CPU_THREAD_GBS_DDR5 if _DDR5_CPU.search(str(brief.get("cpu") or "")) else CPU_THREAD_GBS
+    return t * per
+
+
 def estimate_tps(brief, read_gpu_gib, read_ram_gib=0.0, engine=None):
     """
     Оценка скорости генерации на сервере, ток/с. read_gpu_gib — сколько ГиБ весов
@@ -1282,7 +1317,13 @@ def estimate_tps(brief, read_gpu_gib, read_ram_gib=0.0, engine=None):
         # в RAM — 7.3 ток/с (без учёта доли хоста оценка была 17.5)
         share = min(max(brief.get("host_share") or 1.0, HOST_SHARE_MIN), 1.0)
         channels, per_channel = ram_layout(brief)
-        ram_bw = channels * per_channel * RAM_EFF * share
+        if channels <= 2:
+            ram_bw = channels * per_channel * RAM_EFF_DESKTOP
+        else:
+            ram_bw = channels * per_channel * RAM_EFF * share
+        cpu_bw = cpu_expert_gbs(brief)
+        if cpu_bw:
+            ram_bw = min(ram_bw, cpu_bw)      # мало потоков — упор в процессор, а не в память
         t += read_ram_gib * 1.0737 / ram_bw
     return round(1 / t, 1)
 

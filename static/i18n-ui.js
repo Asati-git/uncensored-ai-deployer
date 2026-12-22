@@ -134,6 +134,15 @@ Object.assign(window.I18N_EN.exact, {
   'Небольшие модели для домашнего ПК — от ноутбука без видеокарты до одной карты на 24 ГБ. В режиме «Мой ПК» показаны только те, что запустятся на этой сборке':
     'Small models for a home PC — from a laptop without a GPU to a single 24 GB card. In "My PC" mode only those that will run on this machine are shown',
   '💻 Экономные': '💻 Budget',
+  '🧩 Нишевые': '🧩 Niche',
+  'Узкие модели, которые обгоняют фронтир: перевод, OCR, финансы, поиск по документам, речь, прогнозы, зрение':
+    'Narrow models that beat the frontier: translation, OCR, finance, document search, speech, forecasting, vision',
+  'Где узкая модель обгоняет GPT, Claude и Gemini или равна им за 1/10–1/100 цены: когда результат — не текст, когда нужна скорость на большом потоке и когда есть своя разметка. Группы с кнопкой «Выбрать» — чат-модели, их этот софт разворачивает как обычно; у остальных вместо кнопки написано, чем их запускают.':
+    'Where a narrow model beats GPT, Claude and Gemini or matches them at 1/10–1/100 of the price: when the output is not text, when speed on a large stream matters and when you have your own labels. Groups with a «Pick» button are chat models that this app deploys as usual; the rest say what runs them instead of a button.',
+  'Где узкие не нужны:': 'Where narrow models are not needed:',
+  'право (в том числе российское — ценность КонсультантПлюс и Гаранта в базах), медицинские тексты, финансовая аналитика, налоги, агентный кодинг, математика, рукописный текст и голосовые агенты — там лучше общие модели. Цифры — из независимых лидербордов на 01.12.2026, часть — заявки авторов.':
+    'law (including Russian law — the value of KonsultantPlus and Garant is in their databases), medical texts, financial analysis, taxes, agentic coding, math, handwriting and voice agents — general models are better there. Numbers come from independent leaderboards as of 01.12.2026, some are vendor claims.',
+  'Запуск:': 'How to run:',
   'Отобранные вручную модели для написания кода: расцензуренные сборки плюс группа «Лучшие модели» — оригиналы с цензурой':
     'Hand-picked models for writing code: uncensored builds plus the "Best models" group — the censored originals',
   '★ Топ для кодинга': '★ Top for coding',
