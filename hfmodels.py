@@ -7,6 +7,7 @@ hfmodels.py — поиск актуальных uncensored-моделей на H
 """
 import concurrent.futures
 import datetime
+import http.client
 import json
 import os
 import re
@@ -61,6 +62,11 @@ STRATA_CTX = 131072           # KV после первых 32k уходит в R
 STRATA_ARCHS = {
     "qwen4exp": {
         "title": "Qwen3.8-Flash-Next",
+        # Ту же архитектуру GGUF носят и другие модели, а Strata знает только этот размер.
+        # 2026-12-22: Qwen4-35B (2048 и 256 экспертов) ушла на Strata по одному имени
+        # архитектуры — 4 сервера скачали по 56 ГиБ и упали с «this is not a model size
+        # Strata knows»
+        "hidden": 2560, "experts": 512,
         # Голова MTP для спекуляции — готовый пак Strata из репозитория SC117. Это стоковая
         # голова Qwen (не расцензуренная), годится любой сборке Flash-Next: каждый
         # предложенный ею токен всё равно проверяет основная модель. Закреплена ревизией.
@@ -75,9 +81,14 @@ STRATA_ARCHS = {
 }
 
 
-def strata_recipe(arch):
-    """Что нужно Strata для этой архитектуры GGUF, или None — Strata её не поднимает."""
-    return STRATA_ARCHS.get(str(arch or "").lower())
+def strata_recipe(arch, hidden, experts):
+    """
+    Что нужно Strata для этой модели, или None — Strata её не поднимает. Одной архитектуры
+    мало: сверяем ширину и число экспертов. Размер неизвестен — тоже None: llama.cpp такую
+    модель запустит, а ошибка здесь стоит аренды.
+    """
+    r = STRATA_ARCHS.get(str(arch or "").lower())
+    return r if r and (int(hidden or 0), int(experts or 0)) == (r["hidden"], r["experts"]) else None
 
 
 # Кванты Flash-Next, которые Strata не принимает (сверено по коду его упаковщика и ядер и
@@ -142,24 +153,51 @@ KV_BUDGET_GIB = 16
 
 
 # ---------- HTTP ----------
+class _SameHostAuth(urllib.request.HTTPRedirectHandler):
+    """HF перенаправляет веса на свой CDN, и urllib нёс туда же заголовок с HF_TOKEN. Токен
+    нужен только самому huggingface.co: на другом хосте ссылка уже подписана."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+            new.headers.pop("Authorization", None)
+            new.unredirected_hdrs.pop("Authorization", None)
+        return new
+
+
+_OPENER = urllib.request.build_opener(_SameHostAuth)
+
+
+def hf_open(req, timeout):
+    """urlopen, который не отдаёт HF_TOKEN чужому хосту при редиректе."""
+    return _OPENER.open(req, timeout=timeout)
+
+
 def _get(path, token=None, timeout=25):
     headers = {"User-Agent": "UncensoredAI/1.0"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(f"{HF_API}/{path}", headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with hf_open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         if e.code in (401, 403, 404):
             raise RuntimeError("репозиторий не найден, приватный или gated — проверьте ссылку "
                                "и задайте HF_TOKEN в настройках")
-        raise RuntimeError(f"Hugging Face HTTP {e.code}: {e.read().decode(errors='replace')[:200]}")
-    except (urllib.error.URLError, TimeoutError) as e:
+        try:
+            text = e.read().decode(errors="replace")[:200]
+        except (OSError, http.client.HTTPException):
+            text = ""
+        raise RuntimeError(f"Hugging Face HTTP {e.code}: {text}")
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        # сюда же — оборванный ответ: раньше он летел мимо RuntimeError и ронял всю подборку
         raise RuntimeError(f"Hugging Face недоступен: {e}")
 
 
 # ---------- ссылки ----------
+_REPO_RE = re.compile(r"[A-Za-z0-9][\w.-]*/[A-Za-z0-9_][\w.-]*", re.ASCII)
+
+
 def normalize_ref(value):
     """
     Принимает что угодно и возвращает repo_id 'owner/name':
@@ -170,17 +208,24 @@ def normalize_ref(value):
     s = (value or "").strip()
     if not s:
         raise ValueError("пустая ссылка на модель")
-    if "://" in s or s.startswith("hf.co") or s.startswith("huggingface.co"):
+    if "://" in s or re.match(r"(www\.)?(hf\.co|huggingface\.co)/", s, re.I):
         if "://" not in s:
             s = "https://" + s
-        parts = [p for p in urllib.parse.urlparse(s).path.split("/") if p]
+        url = urllib.parse.urlparse(s)
+        host = (url.hostname or "").removeprefix("www.")
+        if host not in ("huggingface.co", "hf.co"):
+            raise ValueError(f"нужна ссылка на huggingface.co, а это {host or value}")
+        parts = [p for p in url.path.split("/") if p]
+        if parts and parts[0] in ("datasets", "spaces"):
+            raise ValueError(f"это ссылка на {'датасет' if parts[0] == 'datasets' else 'Space'}, а не на модель")
+        if parts and parts[0] == "models":
+            parts = parts[1:]
         if len(parts) < 2:
             raise ValueError(f"не похоже на репозиторий модели: {value}")
-        if parts[0] in ("models", "datasets", "spaces"):
-            parts = parts[1:]
         s = "/".join(parts[:2])
-    s = s.strip("/")
-    if s.count("/") != 1:
+    # «owner/name:Q4_K_M» — так модель записывают для ollama и llama.cpp: квант выбирают ниже
+    s = s.strip("/").split(":")[0]
+    if not _REPO_RE.fullmatch(s):
         raise ValueError(f"ожидался формат owner/name, получено: {value}")
     return s
 
@@ -224,17 +269,18 @@ _NON_LLM_RE = re.compile(
     r"^(text-to-image|image-to-image|text-to-video|image-to-video|diffusers|stable-diffusion|"
     r"sentence-similarity|feature-extraction|automatic-speech-recognition|text-to-speech|"
     r"text-classification|token-classification|fill-mask|image-classification|"
-    r"audio-classification|object-detection|controlnet|lora|"
+    r"audio-classification|object-detection|controlnet|"
     r"image-generation|video-generation|comfyui|comfyui-gguf|flux|sdxl)$",
     re.I,
 )
 
 
-def _is_llm(card):
-    tags = card.get("tags") or []
-    if any(_NON_LLM_RE.match(t) for t in tags):
-        return False
-    return True
+def _is_llm(tags):
+    """
+    Тег «lora» сам по себе ничего не значит: его носят и готовые сборки, влитые из адаптера
+    (из-за него пропадали модели с миллионами скачиваний). Адаптер выдаёт base_model:adapter.
+    """
+    return not any(_NON_LLM_RE.match(t) or t.startswith("base_model:adapter:") for t in tags)
 
 
 def _card(item):
@@ -253,6 +299,7 @@ def _card(item):
         "bpw": detect_bpw(repo),
         "params_b": detect_params(repo),
         "gated": bool(item.get("gated")),
+        "llm": _is_llm(tags),         # по всем тегам: ниже остаются только первые восемь
         "tags": [t for t in tags if not t.startswith(("license:", "region:", "arxiv:"))][:8],
     }
 
@@ -281,7 +328,7 @@ def search(query=None, period=DEFAULT_PERIOD, limit=40, fmt=None, token=None):
                 continue
             if not query and not _UNCENSORED_RE.search(repo):
                 continue
-            if not _is_llm(card):
+            if not card["llm"]:
                 continue
             if fmt and card["format"] != fmt:
                 continue
@@ -431,7 +478,7 @@ TOP_CODING = [
                 "why": "Самая старая база в списке, но 3B активных параметров дают отклик, "
                        "которого нет ни у кого выше. Q4_K_M — 17.3 ГиБ.",
                 "variants": ["jeffrog/Qwen3-Coder-30B-A3B-abliterated-FP8",
-                             "Thaurock/Qwen3-Coder-30B-A3B-Instruct-abliterated-GGUF",
+                             "Thaurock-z/Qwen3-Coder-30B-A3B-Instruct-abliterated-GGUF",
                              "huihui-ai/Huihui-Qwen3-Coder-30B-A3B-Instruct-abliterated"],
             },
             {
@@ -584,7 +631,7 @@ TOP_UNCENSORED = [
                        "и на обычном llama.cpp не запускается.",
                 "variants": ["dealignai/GLM-5.3-Flash-UNCENSORED-FP8",
                              "huihui-ai/Huihui-GLM-5.3-Flash-abliterated-GGUF",
-                             "GCSA-AiLab/GLM-5.3-Flash-Uncensored-RCO-GSQ-GGUF"],
+                             "GCSA-AiLab/GLM-5.3-Flash-Uncensored-RCO-GSQ-GGUF-Original-Archive"],
             },
             {
                 "title": "Inkling-2-Mini Uncensored (AtomicChat)",
@@ -903,8 +950,7 @@ STRATA_TOP = {
                    "держит качество полной модели) с вырезанными отказами. Замер, IQ3_S: RTX 5090 — "
                    "165–204 ток/с, промпт 7000–8800 ток/с; RTX 4090 — 131–162 и 5200–6700. "
                    "Задачи на код 7/7, агентная задача пройдена. Весит 78 ГиБ, эксперты "
-                   "занимают 47 ГиБ RAM; меньшие кванты (IQ3_XXS, IQ2_XS, Q2_0) — для серверов "
-                   "с 48–64 ГБ RAM.",
+                   "занимают 47 ГиБ RAM; квант поменьше — IQ3_XXS, если RAM впритык.",
             "variants": ["SC117/Qwen3.8-Flash-Next-GSQ-RCO-abliterated-GGUF"],
         },
         {
@@ -956,12 +1002,15 @@ TOP_NICHE = [
             {"title": "Hy-MT3 7B", "tier": "рекомендуем",
              "base": "Tencent, плотная 7B, 33 языка, 11.2026",
              "why": "Только перевод: «Translate to Russian: …». 4.8 ГиБ весов — одна карта от 12 ГБ "
-                    "или домашний ПК. Для потока документов в разы дешевле фронтира.",
+                    "или домашний ПК. Для потока документов в разы дешевле фронтира. Контекст "
+                    "ставим 32k: переводу больше не нужно, а карта выходит вдвое меньше.",
+             "ctx": 32768,
              "variants": ["tencent/Hy-MT3-7B-GGUF"]},
             {"title": "Hy-MT3 30B-A3B", "tier": "качество",
              "base": "Tencent, MoE 30B/3B актив.",
              "why": "Крупнее и точнее 7B при той же скорости (активны 3B). 18 ГиБ весов — карта "
-                    "от 24 ГБ или эксперты в RAM.",
+                    "от 24 ГБ или эксперты в RAM. Контекст 16k — чтобы хватило такой карты.",
+             "ctx": 16384,
              "variants": ["tencent/Hy-MT3-30B-A3B-GGUF"]},
             {"title": "Hy-MT3 1.8B", "tier": "лёгкая",
              "base": "Tencent, плотная 1.8B",
@@ -981,6 +1030,7 @@ TOP_NICHE = [
             {"title": "GLM-OCR", "tier": "рекомендуем", "base": "Z.ai, 0.9B, MIT",
              "why": "Самая скачиваемая OCR-модель (2.4 млн за месяц): таблицы, формулы, "
                     "многоколоночная вёрстка. Хватит карты на 12 ГБ.",
+             "ctx": 32768,
              "variants": ["zai-org/GLM-OCR"]},
             {"title": "PaddleOCR-VL-1.6", "tier": "рекомендуем", "base": "Baidu, 0.9B, Apache-2.0",
              "why": "Лучше всех открытых на русском в MDPBench (75.1 — выше Claude Sonnet 4.6 и "
@@ -1031,7 +1081,8 @@ TOP_NICHE = [
         "models": [
             {"title": "Foundation-Sec-8B Instruct", "tier": "рекомендуем",
              "base": "Cisco, Llama 3.1 8B, Apache-2.0",
-             "why": "Разбор угроз, CVE, логов SOC. Карта от 24 ГБ (bf16).",
+             "why": "Разбор угроз, CVE, логов SOC. Карта от 24 ГБ (bf16, контекст 32k).",
+             "ctx": 32768,
              "variants": ["fdtn-ai/Foundation-Sec-8B-Instruct"]},
             {"title": "Qwen3Guard-Gen-8B", "tier": "модерация", "base": "Qwen, 8B, Apache-2.0",
              "why": "Классифицирует запрос и ответ: безопасно / спорно / опасно, с категорией.",
@@ -1047,7 +1098,7 @@ TOP_NICHE = [
         "models": [
             {"title": "Leanstral 1.5", "tier": "рекомендуем",
              "base": "Mistral, MoE 119B/6B актив., Apache-2.0",
-             "why": "67 ГиБ — карта 80–96 ГБ или эксперты в RAM.",
+             "why": "67 ГиБ — карта от 96 ГБ.",
              "variants": ["GZGavinZhao/Leanstral-1.5-119B-A6B-GGUF"]},
         ],
     },
@@ -1194,7 +1245,7 @@ TOP_NICHE = [
         "models": [
             {"title": "ESM-2 650M", "tier": "белки", "base": "Meta, MIT",
              "why": "Эмбеддинги и свойства белков по последовательности; 2.3 млн скачиваний за месяц.",
-             "variants": ["facebook/esm2_t33_650M_UR50D"], "run": _RUN_PY},
+             "variants": ["biohub/esm2_t33_650M_UR50D"], "run": _RUN_PY},
         ],
     },
 ]
@@ -1203,8 +1254,30 @@ TOP_LISTS = {"top": TOP_CODING, "uncensored": TOP_UNCENSORED, "eco": TOP_ECONOMY
 DEFAULT_TOP = "uncensored"
 
 
+# Карточки подборок: в списке десятки репозиториев, и каждое переключение вкладки спрашивало
+# их заново. Без токена Hugging Face даёт 500 запросов за 5 минут — на пятом-десятом
+# переключении подборка пустела. Счётчики за десять минут не устаревают.
+_CARD_MEMO = {}
+CARD_TTL = 600
+
+
 def _meta_card(repo_id, token=None):
     """Живая карточка одного репозитория — тот же формат, что у поиска."""
+    key = (repo_id, token or "")
+    hit = _CARD_MEMO.get(key)
+    if hit and time.time() - hit[0] < CARD_TTL:
+        return dict(hit[1])
+    try:
+        card = _fetch_card(repo_id, token)
+    except RuntimeError:
+        if hit:
+            return dict(hit[1])        # HF не ответил — лучше карточка постарше, чем дыра в списке
+        raise
+    _CARD_MEMO[key] = (time.time(), card)
+    return dict(card)
+
+
+def _fetch_card(repo_id, token=None):
     q = urllib.parse.urlencode([
         ("expand[]", "lastModified"), ("expand[]", "downloads"),
         ("expand[]", "downloadsAllTime"), ("expand[]", "trendingScore"),
@@ -1227,7 +1300,10 @@ _CTX_MEMO = {}
 def _ctx_from_config(repo_id, token=None):
     """Нативный контекст safetensors-модели из её config.json. Он не меняется — запоминаем."""
     if repo_id not in _CTX_MEMO:
-        cfg = _raw_config(repo_id, token)
+        try:
+            cfg = _raw_config(repo_id, token)
+        except RuntimeError:
+            cfg = None          # контекст в карточке — справка: без него модель всё равно нужна
         if not cfg:
             return None         # сбой сети не запоминаем — спросим в следующий раз
         _CTX_MEMO[repo_id] = model_max_ctx(cfg)
@@ -1244,14 +1320,19 @@ def top_coding(fmt=None, token=None, limit=None, kind=DEFAULT_TOP):
     """
     families = TOP_LISTS.get(kind) or TOP_LISTS[DEFAULT_TOP]
     repos = {r for fam in families for m in fam["models"] for r in m["variants"]}
-    cards = {}
+    cards, err = {}, ""
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         futures = {pool.submit(_meta_card, r, token): r for r in repos}
         for fut in concurrent.futures.as_completed(futures):
             try:
                 cards[futures[fut]] = fut.result()
-            except RuntimeError:
-                pass  # репозиторий удалён/переименован/gated — молча пропускаем
+            except RuntimeError as e:
+                err = str(e)  # репозиторий удалён/переименован/gated — пропускаем
+    if repos and not cards:
+        if "429" in err:
+            raise RuntimeError("Hugging Face ограничил частоту запросов. Подождите пару минут; "
+                               "с HF_TOKEN (вкладка «Настройки») лимит вдвое выше")
+        raise RuntimeError("Hugging Face не отвечает — подборку не прочитать. Повторите через минуту")
 
     out = []
     for fam in families:
@@ -1270,6 +1351,8 @@ def top_coding(fmt=None, token=None, limit=None, kind=DEFAULT_TOP):
                 "base": entry.get("base", ""), "variants": variants,
                 # не чат-модель: этим софтом не разворачивается, в UI — чем её запускать
                 "run": entry.get("run"),
+                # контекст, с которым её стоит ставить, если весь ей не нужен (перевод, OCR)
+                "ctx": entry.get("ctx"),
                 "repo_id": head["repo_id"], "url": head["url"],
                 "downloads": head["downloads"], "downloads_all": head["downloads_all"],
                 "likes": max(v["likes"] for v in variants),
@@ -1438,19 +1521,48 @@ def _weight_bytes(entries):
     return total
 
 
+def _loaded_bytes(entries):
+    """
+    Сколько весов движок загрузит в видеопамять. Официальные репозитории кладут рядом те же
+    веса ещё раз — original/, metal/, consolidated*.safetensors, — и сумма всех файлов
+    завышала память вдвое-втрое: gpt-oss-20b выходила 38 ГиБ вместо 13. Загружаются файлы из
+    корня; если там ничего нет — считаем всё, как лежит.
+    """
+    main = [e for e in entries if re.fullmatch(r"(?!consolidated|adapter)[^/]+\.safetensors",
+                                               str(e.get("path") or ""), re.I)]
+    return _weight_bytes(main) or _weight_bytes(entries)
+
+
 def _raw_config(repo_id, token=None):
     """
     config.json репозитория. HF в `models/<id>` отдаёт его урезанным — без числа слоёв
     и голов, а они нужны для KV-кэша, поэтому тянем файл напрямую.
+    {} — файла нет или к нему нет доступа. Сбой связи — RuntimeError: по пустому конфигу
+    карточка получалась с контекстом 32k вместо 262k и запоминалась на полчаса.
     """
     url = f"https://huggingface.co/{repo_id}/resolve/main/config.json"
     headers = {"User-Agent": "UncensoredAI/1.0"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    for attempt in range(3):
+        try:
+            with hf_open(urllib.request.Request(url, headers=headers), timeout=20) as r:
+                raw = r.read()
+            break
+        except urllib.error.HTTPError as e:
+            if e.code != 429 and e.code < 500:
+                return {}
+            err = f"HTTP {e.code}"
+        except (OSError, http.client.HTTPException) as e:
+            err = str(e)
+        if attempt == 2:
+            raise RuntimeError(f"Hugging Face не отдал config.json {repo_id} ({err}) — повторите через минуту")
+        time.sleep(1.5 * (attempt + 1))
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as r:
-            cfg = json.loads(r.read().decode())
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        cfg = json.loads(raw.decode())
+    except ValueError:
+        return {}
+    if not isinstance(cfg, dict):
         return {}
     # у свежих мультимодальных архитектур параметры текстовой части лежат отдельно
     if not cfg.get("num_hidden_layers") and isinstance(cfg.get("text_config"), dict):
@@ -1465,7 +1577,8 @@ def _base_repo(meta):
     base = (meta.get("cardData") or {}).get("base_model")
     if isinstance(base, list):
         base = base[0] if base else None
-    return base if isinstance(base, str) and base.count("/") == 1 else None
+    # автор мог написать там что угодно («моя модель / v2») — такое в адрес не подставляем
+    return base if isinstance(base, str) and _REPO_RE.fullmatch(base) else None
 
 
 # Байт на элемент KV-кэша. llama.cpp мы запускаем с q8_0-кэшем, TabbyAPI — с Q8;
@@ -1489,7 +1602,8 @@ def kv_cache_gib(cfg, ctx, engine):
         return None
     types = cfg.get("layer_types")
     if isinstance(types, list) and types:
-        attn_layers = sum(1 for t in types if "linear" not in str(t).lower())
+        # у линейных слоёв и Mamba состояние постоянное, с контекстом оно не растёт
+        attn_layers = sum(1 for t in types if not re.search("linear|mamba", str(t), re.I))
     else:
         attn_layers = layers
     nbytes = KV_BYTES.get(engine, 2)
@@ -1639,7 +1753,7 @@ _SHARD_RE = re.compile(r"-0*\d+-of-0*\d+\.gguf$", re.I)
 # тип llama.cpp и запускается штатной сборкой. Поэтому отсекаем по упаковке, а не по слову
 # «ternary» в имени: иначе в репозитории, где тернарное всё, не остаётся ни одного файла.
 _AUX_GGUF_RE = re.compile(
-    r"(^|/)(mmproj|mtp[-_]|.*imatrix|.*[-_]lora|.*refusal[-_]direction|dflash|patch[-_][^/]*/)"
+    r"(^|/)(mmproj|mtp[-_]|.*imatrix|.*[-_]lora(?![a-z])|.*refusal[-_]direction|dflash|patch[-_][^/]*/)"
     r"|[-_]draft\b|[-_]patch\.gguf$|[-_]patch[-_][\w-]*\.gguf$|fastmtp|[-_]p(?:tq|q)\d[._]\d", re.I)
 # Предпочтительный квант для кода: ниже Q4_K_M заметно сыпется генерация.
 # Имена в репозиториях разнородные (Q4_K_M, Q4_K-0731, q4km), поэтому ищем регулярками.
@@ -1690,15 +1804,22 @@ def _quant_bpw(label):
 # это флагом --n-cpu-moe. Платим процентами скорости, а экономим в разы на VRAM —
 # модель, под которую нужно четыре карты, влезает в одну плюс много RAM.
 _EXPERT_KEYS = ("num_experts", "num_local_experts", "n_routed_experts", "moe_num_experts")
-_TOPK_KEYS = ("num_experts_per_tok", "num_experts_per_token", "moe_topk", "top_k")
+_TOPK_KEYS = ("num_experts_per_tok", "num_experts_per_token", "moe_topk", "top_k_experts", "top_k")
 _SHARED_KEYS = ("n_shared_experts", "num_shared_experts", "moe_num_shared_experts")
+
+
+def _scalar(v):
+    """Число из поля конфига. У Hunyuan там список по слоям — берём наибольшее."""
+    if isinstance(v, list):
+        v = max((x for x in v if isinstance(x, (int, float))), default=0)
+    return int(v or 0)
 
 
 def _first(cfg, keys, default=0):
     for k in keys:
-        v = cfg.get(k)
+        v = _scalar(cfg.get(k))
         if v:
-            return int(v)
+            return v
     return default
 
 
@@ -1727,8 +1848,8 @@ def moe_profile(cfg):
     hidden = int(cfg.get("hidden_size") or cfg.get("n_embd") or 0)
     if experts < 2 or not layers or not hidden:
         return None
-    moe_inter = int(cfg.get("moe_intermediate_size") or cfg.get("intermediate_size") or 0)
-    dense_inter = int(cfg.get("intermediate_size") or moe_inter or 0)
+    moe_inter = _scalar(cfg.get("moe_intermediate_size")) or _scalar(cfg.get("intermediate_size"))
+    dense_inter = _scalar(cfg.get("intermediate_size")) or moe_inter
     if not moe_inter:
         return None
     moe_layers = _moe_layers(cfg, layers) or layers
@@ -1787,7 +1908,13 @@ class _Keys(set):
 # Чьи значения из заголовка читаем (остальные только пропускаем). nextn_predict_layers —
 # сколько в файле слоёв MTP (голов для спекулятивного декодирования): 0 или нет ключа —
 # их нет, и включать MTP нельзя — сервер не стартует.
-_GGUF_WANT = (b".nextn_predict_layers",)
+# embedding_length и expert_count — ширина модели и число экспертов: по ним Strata узнаёт
+# «свою» модель.
+_GGUF_WANT = (b".nextn_predict_layers", b".embedding_length", b".expert_count")
+
+
+# pre — способ нарезки текста на токены: незнакомый llama.cpp модель не загрузит
+_GGUF_WANT_STR = (b"general.architecture", b"tokenizer.ggml.model", b"tokenizer.ggml.pre")
 
 
 def _gguf_tensors(buf):
@@ -1847,8 +1974,8 @@ def _gguf_tensors(buf):
             align = u32()
         elif key.endswith(_GGUF_WANT) and t in (4, 5):
             keys.values[key.decode("utf-8", "replace")] = u32()
-        elif key == b"general.architecture" and t == 8:
-            keys.values["general.architecture"] = string().decode("utf-8", "replace")
+        elif key in _GGUF_WANT_STR and t == 8:
+            keys.values[key.decode()] = string().decode("utf-8", "replace")
         else:
             skip(t)
     out = []
@@ -1874,7 +2001,7 @@ def _gguf_head(repo_id, path, token=None):
         headers["Authorization"] = f"Bearer {token}"
     buf = bytearray()
     want = 256 * 1024
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as r:
+    with hf_open(urllib.request.Request(url, headers=headers), timeout=60) as r:
         while True:
             chunk = r.read(want - len(buf))
             if chunk:
@@ -1952,7 +2079,7 @@ def gguf_moe_split(repo_id, gguf_path, token=None):
         if res:
             _split_disk_put(disk_key, res)   # неудачу не запоминаем: могла быть сеть
     except Exception:  # noqa: BLE001 — без заголовка остаётся оценка по конфигу
-        res = None
+        return None        # и не запоминаем: это могла быть сеть
     _GGUF_SPLIT_CACHE[key] = res
     return res
 
@@ -2316,7 +2443,11 @@ def _pick_gguf(options):
     for want in _QUANT_RANK:
         hits = [o for o in options if re.search(want, o["label"], re.I)]
         if hits:
-            return max(hits, key=lambda o: o["weights_gib"])
+            # почти одинаковые по размеру — один и тот же квант: берём тот, что в корне, а не
+            # из папки с черновиками автора (research/…)
+            top = max(o["weights_gib"] for o in hits)
+            near = [o for o in hits if o["weights_gib"] >= top * 0.95]
+            return min(near, key=lambda o: (o["path"].count("/"), -o["weights_gib"]))
     return options[-1] if options else None
 
 
@@ -2352,26 +2483,85 @@ def _config_with_base(repo_id, meta, own_cfg, token=None):
 # поддержку модели приняли: у GLM-5.3 Flash от orcarouter в файле «glm5next», а в
 # llama.cpp она называется «glm5-next». Такой файл не откроется ни на одном сервере —
 # раньше это выяснялось после аренды и скачивания 300 ГиБ.
-LLAMACPP_ARCH_URL = "https://raw.githubusercontent.com/ggml-org/llama.cpp/master/src/llama-arch.cpp"
-_ARCHS = {"t": 0.0, "names": None}
+LLAMACPP_SRC_URL = "https://raw.githubusercontent.com/ggml-org/llama.cpp/{tag}/src/{file}"
+LLAMACPP_API = "https://api.github.com/repos/ggml-org/llama.cpp"
+_KNOWN = {}        # сборка -> (когда прочитано, архитектуры, токенизаторы)
 # не архитектуры языковой модели (проектор картинок, служебные) — по ним не судим
 _ARCH_IGNORE = {"clip", "mmproj", ""}
 
 
-def llamacpp_archs(timeout=15):
-    """Множество имён архитектур llama.cpp (кэш на 6 ч) или None, если не скачалось."""
-    if _ARCHS["names"] is not None and time.time() - _ARCHS["t"] < 6 * 3600:
-        return _ARCHS["names"]
+def llamacpp_known(tag="master", timeout=15):
+    """
+    Что знает эта сборка llama.cpp: (архитектуры, токенизаторы) — по её исходникам. None —
+    не прочиталось. У номерной сборки исходники не меняются, у master — перечитываем раз в 6 ч.
+    """
+    hit = _KNOWN.get(tag)
+    if hit and (tag != "master" or time.time() - hit[0] < 6 * 3600):
+        return hit[1], hit[2]
     try:
-        req = urllib.request.Request(LLAMACPP_ARCH_URL, headers={"User-Agent": "UncensoredAI/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            src = r.read().decode("utf-8", "replace")
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return _ARCHS["names"]
-    names = set(re.findall(r'\{\s*LLM_ARCH_\w+\s*,\s*"([^"]+)"\s*\}', src))
-    if len(names) > 20:          # разбор явно удался — иначе лучше не судить вовсе
-        _ARCHS.update(t=time.time(), names=names)
-    return _ARCHS["names"]
+        src = {}
+        for f in ("llama-arch.cpp", "llama-vocab.cpp"):
+            req = urllib.request.Request(LLAMACPP_SRC_URL.format(tag=tag, file=f),
+                                         headers={"User-Agent": "UncensoredAI/1.0"})
+            with hf_open(req, timeout=timeout) as r:
+                src[f] = r.read().decode("utf-8", "replace")
+    except (OSError, http.client.HTTPException, ValueError):
+        return (hit[1], hit[2]) if hit else None
+    archs = set(re.findall(r'\{\s*LLM_ARCH_\w+\s*,\s*"([^"]+)"\s*\}', src["llama-arch.cpp"]))
+    pres = set(re.findall(r'tokenizer_pre\s*==\s*"([^"]+)"', src["llama-vocab.cpp"]))
+    if len(archs) <= 20 or len(pres) <= 20:      # разбор не удался — лучше не судить вовсе
+        return (hit[1], hit[2]) if hit else None
+    _KNOWN[tag] = (time.time(), archs, pres)
+    return archs, pres
+
+
+def llamacpp_archs(timeout=15):
+    """Множество имён архитектур llama.cpp или None, если не скачалось."""
+    known = llamacpp_known(timeout=timeout)
+    return known[0] if known else None
+
+
+def llamacpp_unknown(tag, arch, tok=None):
+    """
+    Чего сборка tag не знает в этой модели: '' — всё знает, None — не проверить, иначе текст.
+    tok — (tokenizer.ggml.model, tokenizer.ggml.pre) из заголовка GGUF. Случай 2026-12-22:
+    архитектура Qwen4 знакома, а токенизатор «qwen4» добавили позже нашей сборки — 2× RTX 5090
+    скачали 56 ГиБ и упали с «unknown pre-tokenizer type».
+    """
+    known = llamacpp_known(tag)
+    if not known:
+        return None
+    if arch and str(arch).lower() not in _ARCH_IGNORE and arch not in known[0]:
+        return f"архитектуру «{arch}»"
+    model, pre = tok or ("", "")
+    if model == "gpt2" and pre and pre not in known[1]:     # нарезка есть только у BPE
+        return f"токенизатор «{pre}»"
+    return ""
+
+
+def gguf_tokenizer(repo_id, gguf_path, token=None):
+    """(tokenizer.ggml.model, tokenizer.ggml.pre) из заголовка файла; пусто — не прочитать."""
+    gguf_arch(repo_id, gguf_path, token)
+    v = getattr(_KEYS_CACHE.get((repo_id, gguf_path)), "values", {})
+    return v.get("tokenizer.ggml.model") or "", v.get("tokenizer.ggml.pre") or ""
+
+
+def llamacpp_newest(timeout=20):
+    """(номер, sha256) самой свежей сборки llama.cpp с готовым архивом под CUDA 12.8, или None."""
+    try:
+        req = urllib.request.Request(f"{LLAMACPP_API}/releases?per_page=10",
+                                     headers={"User-Agent": "UncensoredAI/1.0"})
+        with hf_open(req, timeout=timeout) as r:
+            rows = json.loads(r.read().decode())
+    except (OSError, http.client.HTTPException, ValueError):
+        return None
+    for rel in rows if isinstance(rows, list) else []:
+        tag = str(rel.get("tag_name") or "")
+        for a in rel.get("assets") or []:
+            sha = str(a.get("digest") or "").removeprefix("sha256:")
+            if a.get("name") == f"llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz" and re.fullmatch(r"[0-9a-f]{64}", sha):
+                return tag, sha
+    return None
 
 
 def gguf_arch_status(arch):
@@ -2450,6 +2640,14 @@ def gguf_arch(repo_id, gguf_path, token=None):
     return str(getattr(_KEYS_CACHE[key], "values", {}).get("general.architecture") or "")
 
 
+def gguf_size(repo_id, gguf_path, token=None):
+    """{"hidden", "experts"} из заголовка файла; пусто — заголовок не прочитать."""
+    arch = gguf_arch(repo_id, gguf_path, token)
+    vals = getattr(_KEYS_CACHE.get((repo_id, gguf_path)), "values", {})
+    out = {"hidden": vals.get(f"{arch}.embedding_length"), "experts": vals.get(f"{arch}.expert_count")}
+    return {k: v for k, v in out.items() if v}
+
+
 def gguf_mtp_layers(repo_id, gguf_path, token=None):
     """
     Сколько слоёв MTP в выбранном GGUF (0 — нет; None — заголовок не прочитать).
@@ -2490,7 +2688,7 @@ def readme_no_llamacpp(repo_id, token=None):
         headers = {"User-Agent": "UncensoredAI/1.0"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=20) as r:
+        with hf_open(urllib.request.Request(url, headers=headers), timeout=20) as r:
             text = r.read(2 * 1048576).decode("utf-8", "replace")
         text = re.sub(r"<[^>]+>", " ", text)
         for m in _NO_LLAMACPP_RE.finditer(text):
@@ -2557,14 +2755,16 @@ def model_info(ref, ctx=None, token=None, measure=True):
 
     fmt = detect_format(repo_id, tags, files)
     engine = engine_for(fmt)
-    weights = _weight_bytes(entries)
+    weights = _loaded_bytes(entries)
 
     # Конфиг читаем до контекста: из него берётся и нативный максимум контекста, и
     # размер словаря для буфера логитов. У GGUF-репозитория своего конфига нет,
     # поэтому берём его у исходной модели, указанной в карточке как base_model
     own_cfg = _raw_config(repo_id, token)   # собственный конфиг: из него берём квантование
     cfg = _config_with_base(repo_id, meta, own_cfg, token)
-    ctx_max = model_max_ctx(cfg)
+    # нет конфига у предка — контекст называет сам HF: он читает его из заголовка GGUF
+    ctx_max = model_max_ctx(cfg) or int((meta.get("gguf") or {}).get("context_length") or 0) or None
+    asked = bool(ctx)
     ctx = int(ctx) if ctx else default_ctx(cfg, ctx_max, engine)
     if ctx_max:
         ctx = min(ctx, ctx_max)      # больше, чем умеет модель, движок всё равно не даст
@@ -2573,9 +2773,22 @@ def model_info(ref, ctx=None, token=None, measure=True):
     kv_gib = kv_cache_gib(cfg, ctx, engine)
     kv_known = kv_gib is not None
 
+    def rough_kv(params):
+        # конфиг недоступен (бывает, когда базовый репозиторий удалили) — считаем грубо:
+        # у плотной модели с GQA KV-кэш это примерно 0.25 ГиБ на миллиард параметров при 32k
+        return round(max(0.5, params * 0.25 * (ctx / DEFAULT_CTX) * KV_BYTES.get(engine, 2) / 2), 1)
+
+    if not kv_known:
+        params = detect_params(repo_id) or float((meta.get("gguf") or {}).get("total") or 0) / 1e9
+        # грубая оценка не повод просить под кэш десятки гигабайт: контекст по умолчанию
+        # урезаем до бюджета, больше человек задаст сам
+        while params and not asked and ctx > DEFAULT_CTX and rough_kv(params) > KV_BUDGET_GIB:
+            ctx = max(ctx // 2, DEFAULT_CTX)
+        kv_gib = rough_kv(params) if params else None
+
     # GGUF-репозиторий — это набор квантов; рабочий вес задаёт выбранный, а не весь репозиторий
     moe = moe_profile(cfg)
-    all_options = (_gguf_options(entries, ctx, kv_gib if kv_known else 0.0, moe, vocab)
+    all_options = (_gguf_options(entries, ctx, kv_gib or 0.0, moe, vocab)
                    if fmt == "gguf" else [])
     options, low_only = _usable_quants(all_options)
     low_only = low_only and bool(all_options)  # у не-GGUF репозиториев квантов нет вовсе
@@ -2585,12 +2798,12 @@ def model_info(ref, ctx=None, token=None, measure=True):
         weights = int(chosen["weights_gib"] * GIB)
 
     weights_gib = round(weights / GIB, 1) if weights else 0.0
-    if not kv_known:
-        # конфиг недоступен (бывает, когда базовый репозиторий удалили) — считаем грубо:
-        # у плотной модели с GQA KV-кэш это примерно 0.25 ГиБ на миллиард параметров при 32k
-        params = detect_params(repo_id) or max(weights_gib, 1.0)
-        kv_gib = round(max(0.5, params * 0.25 * (ctx / DEFAULT_CTX)
-                           * KV_BYTES.get(engine, 2) / 2), 1)
+    if kv_gib is None:
+        # неизвестно даже число параметров — остаётся вес. Квантам кэш тоже прибавляем:
+        # по их цифрам деплой и подбирает сервер
+        kv_gib = rough_kv(max(weights_gib, 1.0))
+        for o in all_options:
+            o["vram_gib"] = vram_estimate(o["weights_gib"], kv_gib, vocab)
     vram_gib = vram_estimate(weights_gib, kv_gib, vocab) if weights_gib else 0.0
     # Вторая оценка: эксперты в оперативке. Нужна и UI (показать выгоду), и подбору
     # сервера (одна карта вместо четырёх), и деплою (сколько слоёв выгружать).
@@ -2621,17 +2834,29 @@ def model_info(ref, ctx=None, token=None, measure=True):
     offload = (cpu_moe_estimate(moe, weights_gib, kv_gib, vocab)
                if engine == ENGINE_LLAMACPP else None)
     # диск: веса + распакованный кэш загрузчика и система
-    disk_gb = int(weights_gib * 1.15 + 20) if weights_gib else 60
+    # (vLLM скачивает репозиторий целиком, вместе с дублями весов — считаем все файлы)
+    on_disk = weights_gib if chosen else round(_weight_bytes(entries) / GIB, 1)
+    disk_gb = int(on_disk * 1.15 + 20) if weights_gib else 60
 
     # Архитектура: из метаданных HF, а если он её не прочитал (шардированные сборки) — из
     # заголовка файла. Один раз и только при measure: список «для ПК» читает десятки моделей
     arch_name = str((meta.get("gguf") or {}).get("architecture") or "")
     if not arch_name and fmt == "gguf" and chosen and measure:
         arch_name = gguf_arch(repo_id, chosen["path"], token)
+    strata = None
+    if fmt == "gguf" and str(arch_name).lower() in STRATA_ARCHS and strata_quant_ok(chosen["path"] if chosen else ""):
+        # размер — из самого файла; конфиг бывает от предка, а урезанные сборки (меньше
+        # экспертов) от него отличаются
+        size = gguf_size(repo_id, chosen["path"], token) if chosen and measure else {}
+        strata = strata_recipe(arch_name, size.get("hidden") or _scalar(cfg.get("hidden_size")),
+                               size.get("experts") or _first(cfg, _EXPERT_KEYS))
     no_llamacpp = ""
     if fmt == "gguf":
         no_llamacpp = readme_no_llamacpp(repo_id, token)
         missing = gguf_missing_keys(repo_id, chosen["path"], arch_name, token) if chosen else []
+        tok = gguf_tokenizer(repo_id, chosen["path"], token) if chosen and measure else None
+        if not no_llamacpp and tok and llamacpp_unknown("master", "", tok):
+            no_llamacpp = f"llama.cpp пока не знает токенизатор «{tok[1]}» — даже в самой свежей версии"
         if not no_llamacpp and missing:
             no_llamacpp = (f"файл записан форком llama.cpp: в заголовке нет ключа "
                            f"{missing[0]}, без которого llama.cpp архитектуру «{arch_name}» не открывает")
@@ -2653,13 +2878,12 @@ def model_info(ref, ctx=None, token=None, measure=True):
         # архитектура из метаданных GGUF и знает ли её llama.cpp (None — не проверить)
         "arch": arch_name,
         **dict(zip(("arch_supported", "arch_near"),
-                   gguf_arch_status((meta.get("gguf") or {}).get("architecture"))
+                   gguf_arch_status(arch_name)
                    if fmt == "gguf" else (None, ""))),
         # описание модели говорит, что llama.cpp её не запускает (нужен другой движок)
         "no_llamacpp": no_llamacpp,
         # Strata поднимает эту архитектуру — деплой возьмёт его, если не выбран llama.cpp
-        "strata": (strata_recipe(arch_name)
-                   if fmt == "gguf" and strata_quant_ok(chosen["path"] if chosen else "") else None),
+        "strata": strata,
         "downloads": int(meta.get("downloads") or 0),
         "likes": int(meta.get("likes") or 0),
         "updated": (meta.get("lastModified") or "")[:10],

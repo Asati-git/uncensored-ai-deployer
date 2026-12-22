@@ -53,8 +53,8 @@ _ERRORS = {
 # Clore присылает машинные пометки в поле field/error — переводим их на человеческий,
 # иначе «некорректное значение поля запроса (not_enough_balance)» ничего не объясняет.
 _DETAILS = {
-    "not_enough_balance": "на балансе не хватает средств: Clore списывает оплату "
-                          "за сутки вперёд, а не по часам",
+    "not_enough_balance": "на балансе не хватает средств в валюте, которой "
+                          "оплачивается этот заказ",
     "server_rented": "сервер уже арендован кем-то другим",
     "invalid_image": "docker-образ не найден или недоступен",
 }
@@ -202,10 +202,16 @@ def _shared(api_key):
             "down_until": 0.0, "down_why": ""})
 
 
+def _down_left(st):
+    """Сколько секунд осталось от паузы. Больше самой паузы быть не может: значит, часы
+    перевели назад — такую паузу считаем истёкшей, иначе она тянулась бы часами."""
+    left = st["down_until"] - time.time()
+    return left if 0 < left <= BLOCK_COOLDOWN else 0
+
+
 def blocked_for(api_key):
     """Сколько секунд ещё считаем Clore недоступным (0 — доступен)."""
-    st = _shared((api_key or "").strip())
-    return max(0, int(st["down_until"] - time.time()))
+    return int(_down_left(_shared((api_key or "").strip())))
 
 
 class Clore:
@@ -213,6 +219,9 @@ class Clore:
         if not api_key:
             raise CloreError(2, "ключ не задан")
         self.api_key = api_key.strip()
+        if not self.api_key.isascii():
+            # кириллическая «с» вместо латинской; раньше это выглядело как блокировка IP
+            raise CloreError(2, "в ключе есть нелатинские символы — скопируйте его заново")
         self.base = base.rstrip("/")
         self.timeout = timeout
         # stop — функция без аргументов; истина означает «пользователь нажал Стоп».
@@ -238,10 +247,10 @@ class Clore:
 
     def _sleep(self, sec, path):
         """Пауза между повторами, которую обрывает «Стоп» — на безопасных для этого путях."""
-        end = time.time() + sec
+        end = time.monotonic() + sec       # перевод часов паузу не растягивает
         while True:
             self._check_stop(path)
-            left = end - time.time()
+            left = end - time.monotonic()
             if left <= 0:
                 return
             time.sleep(min(left, 0.25))
@@ -280,6 +289,9 @@ class Clore:
             now = time.time()
             wait = max(GLOBAL_GAP - (now - last.get("*", 0)),
                        RATE_LIMITS.get(path, 0) - (now - last.get(path, 0)), 0)
+            # Время прошлого запроса лежит в файле. Часы перевели назад — и «подождать» выходило
+            # на часы вперёд, причём для всех запросов, включая отмену заказа
+            wait = min(wait, max(GLOBAL_GAP, RATE_LIMITS.get(path, 0)))
             if wait > 0:
                 time.sleep(wait)
             now = time.time()
@@ -293,7 +305,7 @@ class Clore:
         self._state["down_why"] = why
 
     def _down_error(self):
-        left = int(self._state["down_until"] - time.time())
+        left = int(_down_left(self._state))
         return CloreError(1, f"Clore.ai не отвечает ({self._state['down_why']}). Похоже на "
                              f"временную блокировку IP за частые запросы — не нажимайте кнопки "
                              f"повторно, следующая попытка не раньше чем через {max(left, 1)} с",
@@ -311,7 +323,7 @@ class Clore:
         safe = path not in NON_IDEMPOTENT
         net_fails = 0
         for attempt in range(retries):
-            if path not in ALWAYS_TRY and time.time() < self._state["down_until"]:
+            if path not in ALWAYS_TRY and _down_left(self._state):
                 raise self._down_error()
             self._check_stop(path)
             self._throttle(path)
@@ -320,7 +332,10 @@ class Clore:
             try:
                 out = self._fetch(req, path)
             except urllib.error.HTTPError as e:
-                payload = e.read().decode(errors="replace")[:300]
+                try:
+                    payload = e.read().decode(errors="replace")[:300]
+                except (OSError, http.client.HTTPException):
+                    payload = ""       # тело ошибки оборвалось — код ответа всё равно известен
                 # любой 5xx не говорит, выполнился ли запрос на стороне Clore
                 gateway = e.code >= 500
                 if e.code == 429:
@@ -332,7 +347,8 @@ class Clore:
                             pause = float(e.headers.get("Retry-After") or 0)
                         except (TypeError, ValueError):
                             pause = 0
-                        self._sleep(max(pause, 3 * (attempt + 1)), path)
+                        # «подождите час» не выполняем: на этом же пути ждёт и отмена заказа
+                        self._sleep(min(max(pause, 3 * (attempt + 1)), 60), path)
                         continue
                     raise CloreError(5, "HTTP 429 — Clore просит реже; попробуйте через минуту")
                 if e.code == 403:
@@ -412,7 +428,14 @@ class Clore:
 
     def my_orders(self, completed=False):
         q = {"return_completed": "true"} if completed else None
-        return self._call("my_orders", query=q).get("orders", [])
+        out = self._call("my_orders", query=q)
+        if not isinstance(out.get("orders"), list):
+            if out.get("code") == 0:
+                return []
+            # Обрывок ответа без списка — это «не знаю», а не «заказов нет»: по пустому списку
+            # заказ считают снятым и перестают за ним следить
+            raise CloreError(1, "в ответе нет списка заказов")
+        return out["orders"]
 
     def create_order(self, server_id, image, currency="bitcoin", order_type="on-demand",
                      ports=None, env=None, command=None, ssh_password=None, ssh_key=None,
@@ -473,7 +496,10 @@ class Clore:
         body = {"id": int(order_id)}
         if issue:
             body["issue"] = issue[:2048]
-        return self._call("cancel_order", body=body)
+        out = self._call("cancel_order", body=body)
+        if "code" not in out:
+            raise CloreError(1, "Clore не подтвердил отмену")   # вызывающий сверит список заказов
+        return out
 
     def order(self, order_id):
         oid = int(order_id)
@@ -639,7 +665,8 @@ def net_down_est(server):
 # а не в карту. Clore каналы не сообщает, но модель процессора известна, а у семейств
 # она фиксированная: EPYC и Xeon Scalable — 8, Xeon E5 — 4, десктопные — 2.
 _RAM_CHANNELS = (
-    (re.compile(r"epyc|xeon.*(platinum|gold|silver|bronze)|threadripper", re.I), 8),
+    (re.compile(r"epyc|xeon.*(platinum|gold|silver|bronze)|threadripper\s+pro", re.I), 8),
+    (re.compile(r"threadripper", re.I), 4),       # обычный, не PRO, — четыре канала
     (re.compile(r"xeon", re.I), 4),
 )
 

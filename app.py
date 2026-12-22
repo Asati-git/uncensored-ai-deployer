@@ -58,7 +58,15 @@ SETTING_KEYS = {
     "LOCAL_DIR": False,
 }
 
-JOB = {"running": False, "log": [], "result": None, "error": None, "started": None, "title": None}
+
+def setting_keys():
+    """Ключи, которыми управляет UI, вместе с ключами подключённых площадок: ошибка «не задан
+    API-ключ» отправляет на вкладку «Настройки», значит, и поле там должно быть."""
+    return {**SETTING_KEYS, **{p["key"]: True for p in deploy.PROVIDERS.values()}}
+
+
+# prev — заказ, который был текущим до запуска: он не относится к идущему деплою
+JOB = {"running": False, "log": [], "result": None, "error": None, "started": None, "title": None, "prev": ""}
 JOB_LOCK = threading.Lock()
 # Поднимается, когда заказ идущего деплоя отменили из UI: поток деплоя видит флаг и
 # останавливается, а не арендует следующий сервер вместо «неподнявшегося».
@@ -88,7 +96,9 @@ def run_deploy(cfg):
         JOB.update(running=True, log=[], result=None, error=None,
                    started=time.time(), title=cfg.get("model"))
         JOB["race"] = bool(cfg.get("race"))
-    JOB_STOP.clear()
+        JOB["prev"] = str(deploy.load_env().get("ORDER") or "")
+        # под замком: иначе «Остановить», нажатое сразу после запуска, могло стереться
+        JOB_STOP.clear()
     cfg = {**cfg, "stop": JOB_STOP.is_set}
 
     def worker():
@@ -143,7 +153,7 @@ def run_local(env, body, token):
         if LJOB["running"]:
             raise RuntimeError("уже идёт установка — дождитесь или остановите её")
         LJOB.update(running=True, log=[], result=None, error=None, started=time.time(), title=ref)
-    LJOB_STOP.clear()
+        LJOB_STOP.clear()
 
     def worker():
         try:
@@ -201,10 +211,18 @@ def local_status(env):
 
 
 # ---------- обработчики API ----------
+def current_rent(order):
+    """Во что обходится текущий заказ — по журналу аренд, без запроса к площадке."""
+    if not order:
+        return None
+    o = next((o for o in history.recent(200) if str(o["order"]) == str(order)), None)
+    return {k: o.get(k) for k in ("price_usd", "cost", "t_rent")} if o else None
+
+
 def env_state():
     env = deploy.load_env()
     settings = {}
-    for k, secret in SETTING_KEYS.items():
+    for k, secret in setting_keys().items():
         val = env.get(k) or ""
         # secret нужен и UI: у секретов пустое поле означает «не менять» (показать их
         # нечем), у обычных пустота — это значение, и его надо уметь сохранить
@@ -219,9 +237,11 @@ def env_state():
         # Считается локально, без запроса в сеть
         "clore_blocked": blocked_for(env.get("CLORE_API_KEY")),
         # площадки аренды: Clore и подключённые из extensions/. ready — ключ задан
-        "providers": [{"id": p["id"], "title": p["title"], "ready": bool(env.get(p["key"]))}
+        "providers": [{"id": p["id"], "title": p["title"], "key": p["key"], "ready": bool(env.get(p["key"]))}
                       for p in deploy.PROVIDERS.values()],
-        "provider": deploy.provider_of(env),   # где взят текущий заказ
+        # где взят текущий заказ. Площадку могли отключить (убрали её модуль) — страница
+        # всё равно обязана открыться
+        "provider": env.get("PROVIDER") or deploy.DEFAULT_PROVIDER,
         "current": {
             "order": env.get("ORDER") or "",
             "server": env.get("SERVER") or "",
@@ -232,6 +252,7 @@ def env_state():
             "engine": env.get("ENGINE") or "",
             "ctx": env.get("CTX") or "",
             "alive": alive,
+            "rent": current_rent(env.get("ORDER")),
             # заказы прерванной гонки: остаются, только если деплой упал посреди неё
             "race_orders": [] if JOB["running"] else
             [x for x in (env.get("RACE_ORDERS") or "").split(",") if x.strip()],
@@ -398,12 +419,12 @@ def api_get(path, q):
 
     if path == "/api/orders":
         clore = cli(env, q)
-        servers = {int(s.get("id", -1)): s for s in clore.marketplace()}
+        servers = {int(s.get("id") or -1): s for s in clore.marketplace()}
         rates = clore.currency_rates(list(servers.values()))
         out = []
         for o in clore.my_orders():
             acc = order_access(o)
-            sid = int(o.get("si", -1))
+            sid = int(o.get("si") or -1)
             # сервер заказа: из маркетплейса, а у площадок, где арендованный сервер из
             # него пропадает, — из самого заказа
             srv = servers.get(sid) or o.get("server")
@@ -454,38 +475,52 @@ def api_get(path, q):
             except Exception as e:  # noqa — оценки справочные, список серверов важнее
                 print(f"  модель для оценок не прочиталась: {e}", flush=True)
                 info = None
-        offers = deploy.find_offers(
-            clore,
+        # то, от чего зависят оценки: одинаково для списка и для серверов из очереди
+        same = dict(
             servers=servers,
-            need_vram=num("vram", 0),
-            need_disk=num("disk", 0),
-            max_price_usd=num("max_price"),
-            gpu_filter=(q.get("gpu") or [""])[0] or None,
             order_type=(q.get("type") or ["on-demand"])[0],
-            min_net=num("min_net", deploy.MIN_NET_DOWN_MBPS),
-            need_ram=num("ram", 0),
             download_gib=num("weights", 0),
             # движок и квант нужны, чтобы не предлагать карты, на которых они не заведутся
             engine=(q.get("engine") or [""])[0] or None,
             quant=(q.get("quant") or [""])[0] or None,
-            allow_old_gpu=(q.get("old_gpu") or [""])[0] == "1",
             # эксперты в оперативке: меняет не фильтр, а сортировку — сервер с восемью
             # каналами памяти выигрывает у вдвое более дешёвого двухканального
             cpu_moe=cpu_moe,
             read_gpu_gib=num("read_gpu", 0), read_ram_gib=num("read_ram", 0),
+            moe_fit=(hfmodels.moe_fit(info, info["weights_gib"],
+                                      info["ctx"] if full_ctx else min(info["ctx"], hfmodels.MOE_CTX))
+                     if cpu_moe and info else None))
+        offers = deploy.find_offers(
+            clore, **same,
+            need_vram=num("vram", 0),
+            need_disk=num("disk", 0),
+            max_price_usd=num("max_price"),
+            gpu_filter=(q.get("gpu") or [""])[0] or None,
+            min_net=num("min_net", deploy.MIN_NET_DOWN_MBPS),
+            need_ram=num("ram", 0),
+            allow_old_gpu=(q.get("old_gpu") or [""])[0] == "1",
             sort=(q.get("sort") or ["value"])[0] if (q.get("sort") or [""])[0] in ("value", "price") else "value",
             balance_usd=bal_usd or None,
             hidden=hidden,
-            moe_fit=(hfmodels.moe_fit(info, info["weights_gib"],
-                                      info["ctx"] if full_ctx else min(info["ctx"], hfmodels.MOE_CTX))
-                     if cpu_moe and info else None),
             limit=int(num("limit", 30)))
+        # Серверы из очереди аренды: сменили квант или контекст — они могли не пройти новые
+        # фильтры и выпасть из списка, а оценка в очереди оставалась от прежнего кванта. Так
+        # под Q8 с полным контекстом уходили карты, выбранные под Q4, и деплой отвергал все
+        # уже после запуска. Считаем их отдельно, без фильтров
+        want = {int(x) for x in (q.get("picked") or [""])[0].split(",") if x.strip().isdigit()}
+        by_id = {int(o["id"]): o for o in offers}
+        picked = [by_id[i] for i in want if i in by_id]
+        if want - set(by_id):
+            picked += [o for o in deploy.find_offers(clore, **same, need_vram=0, need_disk=0, min_net=0,
+                                                     allow_old_gpu=True, blacklist=(), min_reliability=0,
+                                                     check_driver=False, limit=100_000)
+                       if int(o["id"]) in want - set(by_id)]
         # Какой контекст модель получит на каждом сервере — та же оценка, что у деплоя.
         # Без неё в карточке модели «контекст 262k», а после аренды карты на 32 ГБ с Q8
         # в OpenCode оказывалось 110k, и узнавали об этом уже по ошибке переполнения.
         strata = (q.get("engine") or [""])[0] == hfmodels.ENGINE_STRATA
         if info:
-            for o in offers:
+            for o in offers + [o for o in picked if int(o["id"]) not in by_id]:
                 # Strata держит длинный контекст почти бесплатно (KV после 32k — в RAM)
                 if strata:
                     # Strata работает на одной карте: меньше требования — модель не поднимется
@@ -517,6 +552,8 @@ def api_get(path, q):
                 # эхом возвращаем режим: по нему UI понимает, что сортировка учитывала
                 # каналы памяти, и показывает их в карточке сервера
                 "cpu_moe": cpu_moe,
+                # чего из очереди тут нет — того нет и на площадке: заняли или сняли
+                "picked": picked,
                 "offers": offers}
 
     if path == "/api/blacklist":
@@ -532,17 +569,21 @@ def api_get(path, q):
         with JOB_LOCK:
             return {"running": JOB["running"], "stopping": JOB["running"] and JOB_STOP.is_set(),
                     "log": list(JOB["log"]), "result": JOB["result"],
-                    "error": JOB["error"], "title": JOB["title"],
+                    "error": JOB["error"], "title": JOB["title"], "prev_order": JOB["prev"],
                     "elapsed": int(time.time() - JOB["started"]) if JOB["started"] else 0}
 
     raise FileNotFoundError(path)
 
 
-def api_post(path, body):
+def api_post(path, body, local=True):
+    """local — запрос пришёл с этого же компьютера."""
+    if not isinstance(body, dict):
+        raise ValueError("ожидался JSON-объект")
     env = deploy.load_env()
 
     if path == "/api/settings":
-        updates = {k: str(v).strip() for k, v in (body or {}).items() if k in SETTING_KEYS}
+        known = setting_keys()
+        updates = {k: str(v).strip() for k, v in (body or {}).items() if k in known}
         # перевод строки внутри значения дописал бы в .env посторонний ключ
         bad = sorted(k for k, v in updates.items() if "\n" in v or "\r" in v)
         if bad:
@@ -550,6 +591,15 @@ def api_post(path, body):
         if updates:
             deploy.save_env_keys(updates)
         return {"ok": True, "saved": sorted(updates)}
+
+    if path == "/api/key":
+        # ключ к развёрнутой модели — вставить в сторонний клиент. Раньше за ним лезли в .env.
+        # Только с этого компьютера: UI, открытый в сеть (--host), ключи не раздаёт
+        if not local:
+            raise ValueError("ключ показывается только на компьютере, где запущена программа")
+        if not env.get("API_KEY"):
+            raise ValueError("ключ вашего API не задан (вкладка «Настройки»)")
+        return {"key": env["API_KEY"]}
 
     if path == "/api/local/run":
         run_local(env, body or {}, env.get("HF_TOKEN") or None)
@@ -602,7 +652,8 @@ def api_post(path, body):
                 raise ValueError("нет развёрнутой модели — сначала разверните её")
             url, key = current["API_URL"], current.get("API_KEY", "")
             ctx = int(current.get("CTX") or deploy.DEFAULT_CTX)
-            title, origin = (current.get("MODEL_REPO") or "").split("/")[-1], "Clore"
+            title = (current.get("MODEL_REPO") or "").split("/")[-1]
+            origin = (deploy.PROVIDERS.get(current.get("PROVIDER") or deploy.DEFAULT_PROVIDER) or {}).get("title", "Clore")
             engine = current.get("ENGINE")
         if b.get("target") == "desktop":
             return {"ok": True, **deploy.write_claude_desktop(url, key, title, origin, engine,
@@ -628,7 +679,9 @@ def api_post(path, body):
                                     (current.get("MODEL_REPO") or "").split("/")[-1],
                                     logf=job_log,
                                     ctx=int(current.get("CTX") or deploy.DEFAULT_CTX),
-                                    engine=current.get("ENGINE"))
+                                    engine=current.get("ENGINE"),
+                                    # у Strata нет /props: что модель рассуждает, говорим сами
+                                    reasoning=True if current.get("ENGINE") == hfmodels.ENGINE_STRATA else None)
         return {"ok": ok, "paths": list(deploy.OPENCODE_CFG_USED)}
 
     if path == "/api/theme":
@@ -760,7 +813,9 @@ def api_post(path, body):
         current = str(fresh.get("ORDER") or "")
         if str(oid) in (current, str(env.get("ORDER") or "")):
             with JOB_LOCK:
-                running = JOB["running"]
+                # Отключить прежний сервер, пока ставится новый, — обычное дело: деплой от этого
+                # останавливаться не должен. Раньше он принимал его за свой и отменял всё
+                running = JOB["running"] and str(oid) != JOB["prev"]
             if running:
                 # это заказ идущего деплоя — останавливаем его, иначе поток примет
                 # отменённый сервер за неподнявшийся и арендует следующий из очереди
@@ -896,7 +951,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, api_get(parsed.path, urllib.parse.parse_qs(parsed.query)))
         except FileNotFoundError:
             self._send(404, {"error": "неизвестный эндпоинт"})
-        except (CloreError, RuntimeError, ValueError) as e:
+        except (CloreError, RuntimeError, ValueError, SystemExit) as e:
+            # SystemExit — так deploy сообщает о негодных настройках (площадка не подключена,
+            # пресет не читается). Без него страница получала обрыв связи вместо текста ошибки
             self._send(400, {"error": str(e)})
         except ConnectionError:
             self.close_connection = True
@@ -909,16 +966,17 @@ class Handler(BaseHTTPRequestHandler):
         if why:
             return self._send(403, {"error": why})
         parsed = urllib.parse.urlparse(self.path)
-        length = int(self.headers.get("Content-Length") or 0)
         try:
-            body = json.loads(self.rfile.read(length).decode() or "{}")
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(max(length, 0)).decode() or "{}")
         except ValueError:
             return self._send(400, {"error": "ожидался JSON"})
         except ConnectionError:
             self.close_connection = True
             return
         try:
-            self._send(200, api_post(parsed.path, body))
+            local = self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+            self._send(200, api_post(parsed.path, body, local))
         except FileNotFoundError:
             self._send(404, {"error": "неизвестный эндпоинт"})
         except (CloreError, RuntimeError, ValueError, KeyError, SystemExit) as e:
@@ -928,6 +986,13 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa
             traceback.print_exc()
             self._send(500, {"error": f"{e.__class__.__name__}: {e}"})
+
+
+class Server(ThreadingHTTPServer):
+    # По умолчанию в очереди ждут 5 соединений, а страница при загрузке открывает больше: на
+    # лишние Windows отвечает отказом, и UI показывал ошибку при работающей программе
+    request_queue_size = 128
+    daemon_threads = True
 
 
 def _stop_job_on_exit():
@@ -979,7 +1044,7 @@ def main():
         ALLOWED_HOSTS.add(bind)
 
     url = f"http://{args.host}:{args.port}/"
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    srv = Server((args.host, args.port), Handler)
     threading.Thread(target=_market_warmer, daemon=True).start()
     # Сторож простоя: отменяет наш сервер, к которому час никто не обращался. Если он уже
     # работает фоновым процессом (после deploy.bat), поток ждёт и подхватит, когда тот выйдет

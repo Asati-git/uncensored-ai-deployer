@@ -18,6 +18,9 @@ const OFFERS_SHOWN = 30;
 // Сколько серверов можно поставить в очередь аренды. Деплой пробует их по порядку:
 // не поднялся первый — берётся следующий. Предел тот же, что в deploy.py.
 const MAX_PICK = 10;
+// потолок контекста у Strata и «экспертов в RAM» без галочки «только полный контекст»
+// (hfmodels.STRATA_CTX и MOE_CTX)
+const CAPPED_CTX = 131072;
 const TOP_KINDS = { uncensored: 'uncensored', top: 'top', eco: 'eco', niche: 'niche' };
 const state = { model: null, offers: [], env: null, polling: null, period: 'uncensored', gguf_file: '',
   // где запускать: 'clore' — аренда сервера, 'pc' — этот компьютер. Запоминаем между сессиями
@@ -62,8 +65,10 @@ function setProvider(id) {
   state.offers = []; state.offersData = null; state.offersSig = null;
   if ($('offers')) $('offers').innerHTML = '';
   renderPlan();
-  if (document.querySelector('.tab.active')?.dataset.tab === 'server') autoOffers();
-  if (document.querySelector('.tab.active')?.dataset.tab === 'orders') { loadOrders(); loadWallets(); loadHistory(); }
+  renderStatusPill();
+  renderSetup();
+  if (activeTab() === 'server') autoOffers();
+  if (activeTab() === 'orders') { loadOrders(); loadWallets(); loadHistory(); }
 }
 
 const PERIOD_NOTE = {
@@ -95,7 +100,16 @@ const PERIOD_NOTE = {
 };
 
 // ───────── сеть ─────────
+// Чтение при разовом сбое соединения повторяем; POST — нет: он мог успеть выполниться
 async function api(path, body, timeoutMs) {
+  try { return await apiOnce(path, body, timeoutMs); } catch (e) {
+    if (body || !(e instanceof TypeError)) throw e;
+    await new Promise((r) => { setTimeout(r, 700); });
+    return apiOnce(path, body, timeoutMs);
+  }
+}
+
+async function apiOnce(path, body, timeoutMs) {
   const opts = body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {};
   let res;
   if (timeoutMs) {
@@ -120,8 +134,32 @@ function toast(msg, bad) {
   t.textContent = msg;
   t.className = 'show' + (bad ? ' bad' : '');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.className = ''), 4200);
+  // ошибку надо успеть прочитать; любой тост закрывается щелчком
+  toastTimer = setTimeout(() => (t.className = ''), bad ? 9000 : 4200);
 }
+$('toast').onclick = () => { $('toast').className = ''; };
+
+// Копирование: Clipboard API есть только на localhost и https. UI, открытый по адресу
+// в сети (--host), остаётся без него — тогда копируем по-старому
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch (e) {
+    const t = el('textarea');
+    t.value = text;
+    t.style.cssText = 'position:fixed;opacity:0';
+    document.body.appendChild(t);
+    t.select();
+    const ok = document.execCommand('copy');
+    t.remove();
+    if (!ok) return toast('не удалось скопировать — выделите текст вручную', true);
+  }
+  toast('скопировано');
+}
+document.addEventListener('click', (e) => {
+  const n = e.target.closest?.('.copy');
+  if (n) copyText(n.dataset.copy || '');
+});
 
 // Счётчик, а не флаг: одно и то же действие запускается разными путями (кнопка, Enter,
 // смена фильтра). Раньше второй вызов запоминал как «исходную» надпись уже «ищу…», и
@@ -177,15 +215,30 @@ const fmtCtx = (c) => !c ? '—' : c >= 1e6 ? +(c / 1e6).toFixed(1) + 'M'
 const ctxBadge = (c) => !c ? '' : `<span class="badge ctx${c >= 500000 ? ' long' : c < 131072 ? ' short' : ''}"
   title="Нативный контекст модели — потолок, а не обещание: сколько войдёт на деле, зависит от видеопамяти сервера (см. список серверов)">контекст до ${fmtCtx(c)}</span>`;
 
+// часы -> «13 мин», «5.2 ч», «41 дн»: «0.22 ч» и «1004.9 ч» в уме не переводятся
+const fmtHours = (h) => h == null ? '?' : h < 1 ? `${Math.max(1, Math.round(h * 60))} мин`
+  : h < 48 ? `${+h.toFixed(h < 10 ? 1 : 0)} ч` : `${Math.round(h / 24)} дн`;
+const ENGINE_NAME = { llamacpp: 'llama.cpp', vllm: 'vLLM', tabby: 'TabbyAPI', strata: 'Strata' };
+const engineName = (e) => ENGINE_NAME[e] || e || '—';
+const gpuShort = (g) => String(g || '').replace(/^NVIDIA\s+/i, '').replace(/^GeForce\s+/i, '');
+
 // ───────── вкладки ─────────
+const activeTab = () => document.querySelector('.tab.active')?.dataset.tab;
 document.querySelectorAll('.tab').forEach((tab) => {
   tab.onclick = () => {
-    document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t === tab));
+    document.querySelectorAll('.tab').forEach((t) => {
+      t.classList.toggle('active', t === tab);
+      t.setAttribute('aria-selected', String(t === tab));
+    });
+    // после обновления страницы остаёмся на той же вкладке
+    sessionStorage.setItem('tab', tab.dataset.tab);
     document.querySelectorAll('.page').forEach((p) => p.classList.toggle('active', p.id === 'page-' + tab.dataset.tab));
     if (tab.dataset.tab === 'orders') { loadOrders(); loadWallets(); loadHistory(); }
-    if (tab.dataset.tab === 'server') autoOffers();
+    // на «Деплое» — ради очереди: её оценки могли остаться от прошлого кванта
+    if (tab.dataset.tab === 'server' || (tab.dataset.tab === 'deploy' && state.offers.length)) autoOffers();
     if (STEPS.clore.includes(tab.dataset.tab) || STEPS.pc.includes(tab.dataset.tab)) state.lastStep = tab.dataset.tab;
     updateStepNav();
+    if (tab.dataset.tab === 'deploy') stickLog();
     window.scrollTo({ top: 0 });
   };
 });
@@ -206,17 +259,42 @@ function stepDone(id) {
   return false;
 }
 
+// Сводка выбора внизу экрана: что будет развёрнуто, где и почём. Щелчок ведёт к этапу
+function renderStepSum() {
+  const box = $('step-sum');
+  const m = state.model;
+  const cell = (cap, val, tab, cls = '') =>
+    `<button class="sum ${cls}" data-go="${tab}"><small>${cap}</small><b>${val}</b></button>`;
+  const parts = [cell('Модель', m ? esc(m.repo_id.split('/').pop()) : 'не выбрана', 'model', m ? 'wide' : 'none')];
+  if (state.where === 'pc') {
+    const row = (m?.local?.options || []).find((r) => r.path === state.gguf_file) || m?.local?.best;
+    if (m) {
+      parts.push(cell('На этом ПК', row?.mode ? esc(MODE_NAME[row.mode]) : 'не влезет', 'model', row?.mode ? '' : 'none'));
+      if (row?.ctx) parts.push(cell('Контекст', fmtCtx(row.ctx), 'model'));
+    }
+  } else if (m) {
+    const q = state.offers;
+    parts.push(cell('Сервер', !q.length ? 'подберётся сам'
+      : q.length === 1 ? `${q[0].gpu_count}× ${esc(gpuShort(q[0].gpu))}` : `в очереди: ${q.length}`, 'server', q.length ? '' : 'none'));
+    if (q.length) parts.push(cell('Цена', fmtUsd(q[0].price_used), 'server'));
+  }
+  box.innerHTML = parts.join('');
+  box.querySelectorAll('[data-go]').forEach((b) => { b.onclick = () => goStep(b.dataset.go); });
+}
+
 function updateStepNav() {
+  renderStepSum();
   const prev = $('step-prev'), next = $('step-next');
   if (!prev || !next) return;
   const steps = STEPS[state.where] || STEPS.clore;
-  const cur = document.querySelector('.tab.active')?.dataset.tab;
+  const cur = activeTab();
   const i = steps.indexOf(cur);
   if (i < 0) {
     // «Заказы» и «Настройки» — не этапы: предлагаем вернуться туда, где остановились
     const back = steps.includes(state.lastStep) ? state.lastStep : steps[0];
     prev.classList.add('hidden');
     next.classList.remove('hidden', 'ready');
+    next.classList.add('primary');
     next.textContent = `↩ Вернуться: ${tabName(back)}`;
     next.onclick = () => goStep(back);
     return;
@@ -228,13 +306,15 @@ function updateStepNav() {
   }
   if (i === steps.length - 1) {
     // последний этап: дальше идти некуда, но к заказам перейти полезно
-    next.classList.remove('hidden', 'ready');
+    // главная кнопка здесь — «Арендовать» на самой странице, поэтому эта — неяркая
+    next.classList.remove('hidden', 'ready', 'primary');
     next.textContent = `${tabName('orders')} →`;
     next.onclick = () => goStep('orders');
     return;
   }
   const to = steps[i + 1];
   next.classList.remove('hidden');
+  next.classList.add('primary');
   next.textContent = `Далее: ${tabName(to)} →`;
   next.onclick = () => goStep(to);
   const ready = stepDone(cur);
@@ -245,27 +325,25 @@ function updateStepNav() {
 
 // ───────── состояние ─────────
 async function loadState() {
-  const s = await api('/api/state');
+  let s;
+  try { s = await api('/api/state'); } catch (e) {
+    // программу закрыли, а страница осталась: без этого шапка продолжала бы показывать «онлайн»
+    const p = $('status-pill');
+    p.className = 'pill bad';
+    p.textContent = 'нет связи с программой';
+    p.title = 'Окно UncensoredAI закрыто? Запустите ui.bat и обновите страницу';
+    throw e;
+  }
   state.env = s;
+  state.stateAt = Date.now();
   state.providers = s.providers || [];
+  renderProviderKeys();
   renderProviders();
-
-  if (!$('model-ctx').placeholder.includes('по умолчанию')) $('model-ctx').placeholder = `контекст (${s.defaults.ctx})`;
 
   const cur = s.current;
   // заметка о пути OpenCode относится к конкретному заказу — сменился заказ, убираем её
   if (state.noteOrder !== cur.order) { state.noteOrder = cur.order; state.opencodeNote = ''; }
-  const pill = $('status-pill');
-  if (!s.settings.CLORE_API_KEY.set) { pill.className = 'pill warn'; pill.textContent = 'нет ключа Clore'; }
-  else if (s.clore_blocked > 0) {
-    // Cloudflare перед Clore временно не пускает этот IP. Кнопки, которые ходят в Clore,
-    // ответят ошибкой сразу; повторные нажатия только продлевают блокировку
-    pill.className = 'pill warn';
-    pill.textContent = `Clore недоступен — пауза ${s.clore_blocked} с`;
-    pill.title = 'Похоже на временную блокировку IP за частые запросы. Подождите и не нажимайте кнопки повторно';
-  } else if (cur.alive) { pill.className = 'pill ok'; pill.textContent = `модель онлайн · заказ ${cur.order}`; }
-  else if (cur.order) { pill.className = 'pill warn'; pill.textContent = `заказ ${cur.order} · API молчит`; }
-  else { pill.className = 'pill'; pill.textContent = 'сервер не арендован'; }
+  renderStatusPill();
 
   for (const [k, v] of Object.entries(s.settings)) {
     const input = $('s-' + k);
@@ -285,14 +363,107 @@ async function loadState() {
     input.dataset.loaded = v.value || '';
   }
 
+  renderSetup();
   renderCurrent();
-  if (!state.model && cur.model_repo) $('model-ref').value = cur.model_repo;
+  // подсказываем последнюю развёрнутую модель, но не поверх того, что человек уже печатает
+  if (!state.model && cur.model_repo && !$('model-ref').value && document.activeElement !== $('model-ref')) {
+    $('model-ref').value = cur.model_repo;
+  }
   renderPlan();
+}
+
+// Ключ выбранной площадки задан?
+function providerReady() {
+  const p = state.providers.find((x) => x.id === state.provider);
+  return p ? p.ready : Boolean(state.env?.settings?.CLORE_API_KEY?.set);
+}
+
+function renderStatusPill() {
+  const s = state.env;
+  const pill = $('status-pill');
+  if (!s) return;
+  const cur = s.current;
+  pill.title = 'Открыть карточку текущего сервера';
+  if (!providerReady()) {
+    pill.className = 'pill warn';
+    pill.textContent = `нет ключа ${providerTitle()}`;
+    pill.title = 'Вставить ключ на вкладке «Настройки»';
+  } else if (s.clore_blocked > 0 && state.provider === 'clore') {
+    // Cloudflare перед Clore временно не пускает этот IP. Кнопки, которые ходят в Clore,
+    // ответят ошибкой сразу; повторные нажатия только продлевают блокировку
+    pill.className = 'pill warn';
+    pill.textContent = `Clore недоступен — пауза ${s.clore_blocked} с`;
+    pill.title = 'Похоже на временную блокировку IP за частые запросы. Подождите и не нажимайте кнопки повторно';
+  } else if (cur.alive) { pill.className = 'pill ok'; pill.textContent = `модель онлайн · заказ ${cur.order}`; }
+  else if (cur.order) { pill.className = 'pill warn'; pill.textContent = `заказ ${cur.order} · API молчит`; }
+  else { pill.className = 'pill'; pill.textContent = 'сервер не арендован'; }
+}
+
+// Поля ключей для подключённых площадок. Раньше ошибка отправляла за таким ключом на
+// вкладку «Настройки», а поля там не было — только правка .env руками
+function renderProviderKeys() {
+  const box = $('provider-keys');
+  for (const p of state.providers) {
+    if (p.id === 'clore' || !p.key || $('s-' + p.key)) continue;
+    const label = el('label', '', `API-ключ ${esc(p.title)}
+      <input id="s-${esc(p.key)}" type="password" placeholder="не задан">`);
+    box.appendChild(label);
+  }
+}
+
+const newApiKey = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), (x) => x.toString(16).padStart(2, '0')).join('');
+
+// открыть «Настройки» на нужном поле
+function openSetting(key) {
+  goStep('settings');
+  const input = $('s-' + key);
+  if (!input) return;
+  input.scrollIntoView({ block: 'center' });
+  input.focus();
+}
+
+// Первый запуск: чего не хватает, чтобы арендовать, — с кнопкой, которая это исправляет.
+// Раньше узнавали об этом по ошибке после «Арендовать и развернуть»
+function renderSetup() {
+  const box = $('setup');
+  const s = state.env;
+  const items = [];
+  if (s && state.where !== 'pc') {
+    const p = state.providers.find((x) => x.id === state.provider) || { id: 'clore', title: 'Clore', key: 'CLORE_API_KEY' };
+    if (!providerReady()) {
+      items.push([`<b>API-ключ ${esc(p.title)}</b> <span>— без него не видно серверов и нечем арендовать.</span>${p.id === 'clore'
+        ? ' <a href="https://clore.ai/register?ref_id=hwiqaztv" target="_blank" rel="noopener">Завести аккаунт</a> <span>→ кабинет Clore → Settings → API</span>' : ''}`,
+      'Вставить ключ', () => openSetting(p.key || 'CLORE_API_KEY')]);
+    }
+    if (!s.settings.API_KEY?.set) {
+      items.push(['<b>Пароль к вашей модели</b> <span>— им закрыт развёрнутый API, чтобы моделью не пользовались чужие.</span>',
+        'Создать автоматически', async (btn) => {
+          busy(btn, true, 'сохраняю…');
+          try {
+            await api('/api/settings', { API_KEY: newApiKey() });
+            await loadState();
+            toast('пароль создан и сохранён в .env');
+          } catch (e) { toast(e.message, true); busy(btn, false); }
+        }]);
+    }
+  }
+  box.classList.toggle('hidden', !items.length);
+  box.innerHTML = items.length ? '<h2>Осталось настроить</h2>' : '';
+  items.forEach(([html, label, act]) => {
+    const row = el('div', 'setup-row', `<div class="grow">${html}</div>`);
+    const b = el('button', 'primary', label);
+    b.onclick = () => act(b);
+    row.appendChild(b);
+    box.appendChild(row);
+  });
 }
 
 function renderCurrent() {
   const c = state.env?.current || {};
   const box = $('current');
+  $('current-actions').classList.toggle('hidden', !c.order && !c.api_url);
+  $('d-force-box').classList.toggle('hidden', !c.order);
+  if (!c.order) $('d-force').checked = false;
   // Заказы гонки, которую прервали (упал UI или компьютер): они оплачиваются, а в карточку
   // как «текущий» не попадают — без этого предупреждения про них никто бы не узнал
   const race = (c.race_orders || []);
@@ -308,21 +479,30 @@ function renderCurrent() {
       : '<p class="muted">Активного заказа нет.</p>');
     return;
   }
+  // выделенный мышью адрес не сбрасываем фоновой перерисовкой
+  const sel = window.getSelection();
+  if (sel && !sel.isCollapsed && box.contains(sel.anchorNode)) return;
+  const r = c.rent;
+  const kv = (v, cap, cls = '') => `<div class="kv"><b class="${cls}">${v}</b><span>${cap}</span></div>`;
   box.innerHTML = raceNote + `<div class="grid">
-    <div class="kv"><b>${esc(c.order)}</b><span>заказ ${esc(providerTitle(state.env?.provider))}</span></div>
-    <div class="kv"><b>${esc(c.server || '—')}</b><span>сервер</span></div>
-    <div class="kv"><b>${c.alive ? 'онлайн' : 'поднимается'}</b><span>состояние API</span></div>
-    <div class="kv"><b>${esc(c.engine || '—')}</b><span>движок</span></div>
-    <div class="kv"><b>${fmtCtx(Number(c.ctx))}</b><span>контекст</span></div>
+    ${kv(c.alive ? 'онлайн' : state.jobRunning ? 'поднимается' : 'не отвечает', 'состояние API', c.alive ? 'ok-text' : 'warn-text')}
+    ${r?.price_usd ? kv(fmtUsd(r.price_usd), 'цена') + kv(`$${(r.cost || 0).toFixed(2)}`, 'потрачено ≈') : ''}
+    ${kv(fmtCtx(Number(c.ctx)), 'контекст')}
+    ${kv(esc(engineName(c.engine)), 'движок')}
+    ${kv(esc(c.order), `заказ ${esc(providerTitle(state.env?.provider))}`)}
+    ${kv(esc(c.server || '—'), 'сервер')}
   </div>
-  <div class="muted" style="margin-top:10px">
-    Модель: <code>${esc(c.model_repo || '—')}</code> · id в API: <code>${esc(c.model_name)}</code><br>
-    Base URL: <code class="copy" data-copy="${esc(c.api_url)}">${esc(c.api_url || '—')}</code><br>
-    SSH: <code class="copy" data-copy="${esc(c.ssh)}">${esc(c.ssh || '—')}</code>
-  </div>${state.opencodeNote || ''}`;
-  box.querySelectorAll('.copy').forEach((n) => (n.onclick = () => {
-    navigator.clipboard.writeText(n.dataset.copy || ''); toast('скопировано');
-  }));
+  <table class="conn">
+    <tr><td>Модель</td><td><code>${esc(c.model_repo || '—')}</code></td></tr>
+    ${c.api_url ? `<tr><td>Base URL</td><td title="Скопировать"><code class="copy" data-copy="${esc(c.api_url)}">${esc(c.api_url)}</code></td></tr>
+    <tr><td>Имя модели в API</td><td title="Скопировать"><code class="copy" data-copy="${esc(c.model_name)}">${esc(c.model_name)}</code></td></tr>
+    <tr><td>Ключ API</td><td><button class="link" id="btn-copy-key">скопировать</button></td></tr>` : ''}
+    ${c.ssh ? `<tr><td>SSH</td><td title="Скопировать"><code class="copy" data-copy="${esc(c.ssh)}">${esc(c.ssh)}</code></td></tr>` : ''}
+  </table>${state.opencodeNote || ''}`;
+  const key = $('btn-copy-key');
+  if (key) key.onclick = async () => {
+    try { copyText((await api('/api/key', {})).key); } catch (e) { toast(e.message, true); }
+  };
 }
 
 // ───────── модели ─────────
@@ -387,7 +567,7 @@ function topModel(m) {
     const slot = el('div', 'picked hidden');
     row.querySelector('button').onclick = async () => {
       $('model-ref').value = v.repo_id;
-      await pickModel();
+      await pickModel({ ctx: m.ctx || '' });      // у части подборок указан свой контекст
       // раскрываем выбор кванта на месте — иначе за ним пришлось бы листать вверх
       document.querySelectorAll('.picked').forEach((n) => { n.innerHTML = ''; n.classList.add('hidden'); });
       if (!state.model || state.model.repo_id !== v.repo_id) return;
@@ -440,8 +620,6 @@ async function searchModels() {
   box.innerHTML = '<p class="muted">ищу на Hugging Face…</p>';
   busy($('btn-search'), true, 'ищу…');
   const my = nextReq('search');
-  // в режиме топа свой поисковый запрос не участвует — подборка фиксированная
-  $('q').disabled = top;
   try {
     const q = top
       ? new URLSearchParams({ fmt: $('fmt').value, kind: TOP_KINDS[state.period] })
@@ -449,8 +627,11 @@ async function searchModels() {
     const data = await api((top ? '/api/top?' : '/api/models?') + q);
     if (!isLatest('search', my)) return;      // уже запросили другой список
     const models = top ? data.families : data.models;
-    $('period-note').innerHTML = (PERIOD_NOTE[state.period] || '') +
+    const note = $('period-note');
+    note.innerHTML = (PERIOD_NOTE[state.period] || '') +
       (data.relaxed ? ' <b>За такой срок обновлений не нашлось — показан тренд без ограничения по свежести.</b>' : '');
+    note.classList.remove('open');
+    note.title = 'Щёлкните, чтобы развернуть';
     box.innerHTML = '';
     if (!models.length) {
       box.innerHTML = top
@@ -466,12 +647,39 @@ async function searchModels() {
   finally { busy($('btn-search'), false); }
 }
 
-async function pickModel() {
+// Поиск по Hugging Face. Подборки собраны вручную и запрос не учитывают, поэтому из них
+// переходим в рейтинг. Раньше поле в подборке было просто заблокировано — без объяснений
+function searchHf() {
+  if ($('q').value.trim() && TOP_KINDS[state.period]) {
+    state.periodPicked = true;
+    setPeriod('all');
+  } else searchModels();
+}
+
+// ссылка или owner/name — против слов для поиска
+const looksLikeRef = (v) => /^https?:\/\//i.test(v) || /^(www\.)?(huggingface\.co|hf\.co)\//i.test(v)
+  || /^[\w.-]+\/[\w.-]+(\/\S*)?$/.test(v);
+
+// want: {gguf, ctx, quiet} — восстановление прошлого выбора после обновления страницы
+async function pickModel(want = {}) {
   const ref = $('model-ref').value.trim();
   if (!ref) return toast('вставьте ссылку или выберите модель из списка', true);
+  if (!looksLikeRef(ref)) {
+    $('q').value = ref;
+    searchHf();
+    $('q').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    return;
+  }
   const card = $('model-card');
-  card.classList.remove('hidden');
-  card.innerHTML = '<p class="muted">читаю репозиторий…</p>';
+  const again = Boolean(state.model) && state.modelRef === ref;
+  $('model-box').classList.remove('hidden');
+  $('model-hint').classList.add('hidden');
+  if (!again) {
+    $('model-head').innerHTML = '';
+    $('model-opts').classList.add('hidden');
+    card.innerHTML = '<p class="muted">читаю репозиторий…</p>';
+  }
+  $('model-box').classList.add('loading');
   busy($('btn-pick'), true, '…');
   const my = nextReq('pick');
   try {
@@ -479,17 +687,19 @@ async function pickModel() {
     // Поле «контекст» после выбора модели хранит ЕЁ контекст. Отправлять его можно только
     // для той же модели (человек поправил число) — иначе контекст первой выбранной модели
     // прилипал ко всем следующим: после модели на 32k следующая тоже считалась на 32k.
-    const sameModel = !state.model || state.modelRef === ref;
-    if ($('model-ctx').value && sameModel) q.set('ctx', $('model-ctx').value);
+    const ctx = want.ctx || (state.ctxRef === ref ? $('model-ctx').value : '');
+    if (ctx) q.set('ctx', ctx);
     const { model } = await api('/api/model?' + q);
     if (!isLatest('pick', my)) return;        // пока читали, выбрали другую модель
     // Та же модель перечитывается при смене контекста или режима «Сервер / Мой ПК». Раньше
     // это молча стирало очередь серверов и выбранный квант — и аренда уходила не туда
     const same = Boolean(state.model) && state.modelRef === ref;
     const opts = model.gguf_options || [];
-    const keptQuant = same && opts.some((x) => x.path === state.gguf_file) ? state.gguf_file : '';
+    const prevQuant = same ? state.gguf_file : want.gguf;
+    const keptQuant = prevQuant && opts.some((x) => x.path === prevQuant) ? prevQuant : '';
     state.model = model;
     state.modelRef = ref;
+    state.ctxRef = ref;
     state.gguf_file = keptQuant || model.gguf_file || '';
     if (!same) { state.offers = []; state.offersData = null; state.offersSig = null; }
     // на своём ПК квант выбирается под это железо, а не под сервер — если выбранный не влезает
@@ -498,27 +708,47 @@ async function pickModel() {
       const row = (model.local.options || []).find((r) => r.path === state.gguf_file);
       if (!keptQuant || !row?.mode) state.gguf_file = best.path;
     }
-    renderModelCard(model);
-    applyNeed();
-    $('f-disk').value = model.disk_gb;
     $('model-ctx').value = model.ctx;
     const o = opts.find((x) => x.path === state.gguf_file);
     if (o && state.gguf_file !== model.gguf_file) applyQuant(o);
+    else { renderModelCard(model); applyNeed(); $('f-disk').value = model.disk_gb; }
+    // контекст, заданный руками, держится за своей моделью
+    state.ctxManual = want.ctx || (same ? state.ctxManual : '') || '';
+    rememberPick();
     renderPlan();
     if (same && state.offersData) renderOffers(); else $('offers').innerHTML = '';
-    autoOffers();
-    if (!same) toast(`${model.repo_id}: ${model.format} → ${model.engine}`);
+    // восстановленный выбор серверы не запрашивает, пока человек не откроет «Сервер»
+    if (!want.quiet || activeTab() === 'server') autoOffers();
+    if (!same && !want.quiet) toast(`${model.repo_id}: ${model.format} → ${engineName(effEngine())}`);
   } catch (e) {
     if (!isLatest('pick', my)) return;
-    card.innerHTML = `<p class="muted">не получилось: ${esc(e.message)}</p>`;
+    $('model-head').innerHTML = '';
+    $('model-opts').classList.add('hidden');
+    card.innerHTML = `<p class="warn-text">не получилось: ${esc(e.message)}</p>`;
     state.model = null;
     renderPlan();
-  } finally { busy($('btn-pick'), false); }
+  } finally { busy($('btn-pick'), false); if (isLatest('pick', my)) $('model-box').classList.remove('loading'); }
+}
+
+// Выбор переживает обновление страницы. Контекст запоминаем, только если его задал человек:
+// иначе прилипло бы значение по умолчанию, которое считается под модель
+function rememberPick() {
+  if (!state.model) return;
+  localStorage.setItem('lastPick', JSON.stringify({ ref: state.modelRef, gguf: state.gguf_file, ctx: state.ctxManual || '' }));
 }
 
 // Выбор кванта нужен в двух местах: в карточке модели наверху и прямо в списке подборки,
 // чтобы после «Выбрать» не приходилось листать страницу вверх. Узел строится один раз
 // и вставляется куда попросят; источник правды — state.gguf_file.
+// «IQ3_S/Model-abliterated-IQ3_S» — папка повторяет квант из имени файла: хватит её одной
+function quantName(label) {
+  const [dir, file] = String(label).split('/');
+  return file && file.toLowerCase().includes(dir.toLowerCase()) ? dir : label;
+}
+// Strata берёт в видеопамять только часть модели — требование кванта у неё своё
+const quantVram = (m, o) => (state.where !== 'pc' && m.strata && o.strata && enginePref() !== 'llamacpp'
+  ? o.strata.vram_gib : o.vram_gib);
+
 function quantSelect(m) {
   const opts = m.gguf_options || [];
   if (!opts.length) return null;
@@ -528,10 +758,10 @@ function quantSelect(m) {
     : m.gguf_dropped
       ? `<span class="qnote">${m.gguf_dropped} ${plural(m.gguf_dropped, 'квант', 'кванта', 'квантов')} ниже Q4_K_M скрыт${m.gguf_dropped === 1 ? '' : 'ы'}: для кода не годятся</span>`
       : '<span class="qnote">все кванты репозитория пригодны для кода</span>';
-  const node = el('label', 'muted quant', `Квант
+  const node = el('label', 'field quant', `Квант
     <select>${opts.map((o) => `
       <option value="${esc(o.path)}"${o.path === state.gguf_file ? ' selected' : ''}>
-        ${localMark(m, o.path)}${esc(o.label)} — ${o.weights_gib} ГиБ, нужно ≈${o.vram_gib} ГиБ VRAM${o.parts > 1 ? ` (${o.parts} частей)` : ''}
+        ${localMark(m, o.path)}${esc(quantName(o.label))} — ${o.weights_gib} ГиБ, нужно ≈${quantVram(m, o)} ГиБ VRAM
       </option>`).join('')}</select>${note}`);
   node.querySelector('select').onchange = (e) => applyQuant(opts.find((x) => x.path === e.target.value));
   return node;
@@ -544,23 +774,19 @@ function applyQuant(o) {
   state.model = { ...state.model, weights_gib: o.weights_gib, vram_gib: o.vram_gib, disk_gb: o.disk_gb,
     vram_cpu_moe_gib: o.vram_cpu_moe_gib ?? state.model.vram_cpu_moe_gib,
     ram_gb: o.ram_gb ?? state.model.ram_gb };
-  applyNeed();
   $('f-disk').value = o.disk_gb;
-  if ($('kv-weights')) $('kv-weights').textContent = `${o.weights_gib} GiB`;
-  if ($('kv-vram')) $('kv-vram').textContent = `≈ ${o.vram_gib} GiB`;
-  if ($('kv-vram-moe') && o.vram_cpu_moe_gib) $('kv-vram-moe').textContent = `≈ ${o.vram_cpu_moe_gib} GiB`;
-  if ($('kv-ram') && o.ram_gb) $('kv-ram').textContent = `${o.ram_gb} GB`;
-  if ($('kv-disk')) $('kv-disk').textContent = `${o.disk_gb} GB`;
-  // у Strata свои требования, и не каждый квант он принимает — карточку заново
-  if (state.model.strata) renderModelCard(state.model);
+  renderModelCard(state.model);
+  applyNeed();
   // селекты в карточке и в списке должны показывать одно и то же
   document.querySelectorAll('.quant select').forEach((s) => { s.value = o.path; });
   document.querySelectorAll('.qsummary').forEach((n) => (n.textContent = quantSummary(state.model)));
-  refreshOffersView();
+  rememberPick();
 }
 
-const quantSummary = (m) =>
-  `${m.weights_gib} ГиБ весов · нужно ≈${m.vram_gib} ГиБ VRAM и ${m.disk_gb} GB диска`;
+const quantSummary = (m) => {
+  const sn = strataOn() ? strataNeeds() : null;
+  return `${m.weights_gib} ГиБ весов · нужно ≈${sn ? sn.vram_gib : m.vram_gib} ГиБ VRAM и ${m.disk_gb} ГБ диска`;
+};
 
 // Закрытая модель на Hugging Face: скачать её можно только после того, как аккаунт с
 // HF_TOKEN примет условия на странице модели. Говорим об этом сразу при выборе, а не
@@ -602,7 +828,9 @@ function accessNote(m) {
 
 document.addEventListener('change', (e) => {
   if (e.target?.id !== 'engine-pick') return;
-  localStorage.setItem('enginePref', e.target.value);
+  // выбор в карточке — на этот деплой. Раньше он запоминался навсегда и молча перебивал
+  // «Настройки»: выбранное там «всегда llama.cpp» переставало действовать
+  state.enginePick = e.target.value;
   // от движка зависят и требования к серверу, и оценка скорости — список заново
   state.offers = []; state.offersData = null; state.offersSig = null;
   if (state.model) renderModelCard(state.model);
@@ -615,70 +843,82 @@ document.addEventListener('change', (e) => {
 document.addEventListener('click', (e) => { if (e.target?.id === 'btn-access-recheck') pickModel(); });
 
 function renderModelCard(m) {
-  const engines = { tabby: 'TabbyAPI (ExLlamaV3)', llamacpp: 'llama.cpp server', vllm: 'vLLM', strata: 'Strata' };
   const sn = strataOn() ? strataNeeds() : null;
+  const kv = (v, cap) => `<div class="kv"><b>${v}</b><span>${cap}</span></div>`;
   const engineKv = m.strata && state.where !== 'pc'
     ? `<div class="kv"><select id="engine-pick" title="Strata держит самых частых экспертов в видеопамяти, остальных — в RAM, и угадывает следующие токены (MTP). На наших замерах Qwen3.8-Flash-Next на нём в ~4 раза быстрее llama.cpp и в 10+ раз быстрее читает промпт">
-         <option value="auto"${strataOn() ? ' selected' : ''}>⚡ Strata (≈${m.strata.speedup || 4}× быстрее)</option>
-         <option value="llamacpp"${strataOn() ? '' : ' selected'}>llama.cpp server</option></select><span>движок</span></div>`
-    : `<div class="kv"><b>${esc(engines[m.engine] || m.engine)}</b><span>движок</span></div>`;
-  $('model-card').innerHTML = `
-    <div class="row" style="justify-content:space-between">
+         <option value="auto"${strataOn() ? ' selected' : ''}>⚡ Strata (≈${m.strata.speedup || 4}×)</option>
+         <option value="llamacpp"${strataOn() ? '' : ' selected'}>llama.cpp</option></select><span>движок</span></div>`
+    : kv(esc(engineName(m.engine)), 'движок');
+  $('model-head').innerHTML = `<div class="row between">
       <div class="name"><a href="${esc(m.url)}" target="_blank" rel="noreferrer">${esc(m.repo_id)}</a></div>
       <div class="side">
         <span class="badge ${esc(m.format)}">${esc(m.format)}</span>
-        ${m.uncensored ? '<span class="badge">uncensored</span>' : '<span class="badge warn">не похоже на uncensored</span>'}
+        ${m.uncensored ? '<span class="badge neutral">uncensored</span>' : '<span class="badge warn">не похоже на uncensored</span>'}
         ${m.gated ? '<span class="badge gated">закрытая модель</span>' : ''}
       </div>
-    </div>
+    </div>`;
+  $('model-opts').classList.remove('hidden');
+  const slot = $('quant-slot');
+  slot.innerHTML = '';
+  const sel = quantSelect(m);
+  if (sel) slot.appendChild(sel);
+
+  // Сколько сверх весов и кэша. У моделей с n-gram таблицей (Flash-Next) она лежит в обычной
+  // оперативке, и VRAM выходит меньше весов: разность отрицательная, «~-22.8 на буферы» — чушь
+  const extra = +(m.vram_gib - m.weights_gib - m.kv_gib).toFixed(1);
+  const kvSrc = m.kv_known ? 'KV посчитан по конфигу модели' : 'Конфиг модели недоступен — KV прикинут по числу параметров';
+  const vramText = extra >= 0
+    ? `VRAM = веса + KV-кэш под выбранный контекст + ~${extra} ГиБ на буферы движка
+       (CUDA-контекст, графы и буфер логитов${m.vocab ? ` — словарь ${fmtK(m.vocab)} токенов` : ''}).`
+    : 'VRAM меньше веса файла: часть модели (таблицу n-gram) движок держит в обычной оперативке.';
+  const opened = $('model-card').querySelector('details.explain')?.open;
+  $('model-card').innerHTML = `
     ${accessNote(m)}
-    <div class="grid">
-      ${engineKv}
-      <div class="kv"><b id="kv-weights">${m.weights_gib} GiB</b><span>веса (скачать)</span></div>
-      ${sn ? `<div class="kv"><b>${sn.ram_gb} GB</b><span>нужно RAM (лучше ${sn.ram_good_gb})</span></div>` : ''}
-      <div class="kv"><b id="kv-vram">≈ ${sn ? sn.vram_gib : m.vram_gib} GiB</b><span>нужно VRAM${sn ? ' (одна карта)' : ''}</span></div>
-      ${m.cpu_moe ? `<div class="kv"><b id="kv-vram-moe">≈ ${m.vram_cpu_moe_gib} GiB</b>
-        <span>VRAM с экспертами в RAM</span></div>
-      <div class="kv"><b id="kv-ram">${m.ram_gb} GB</b><span>нужно RAM для этого</span></div>` : ''}
-      <div class="kv"><b>${m.kv_gib} GiB</b><span>KV-кэш${m.kv_known ? '' : ' (оценка)'}</span></div>
-      <div class="kv"><b id="kv-disk">${m.disk_gb} GB</b><span>нужно диска</span></div>
-      <div class="kv"><b>${fmtCtx(m.ctx)}</b><span>контекст${
-        m.ctx_max && m.ctx_max > m.ctx ? ` (модель умеет ${fmtCtx(m.ctx_max)})` : ''}</span></div>
-      <div class="kv"><b>${fmtK(m.downloads)}</b><span>скачиваний</span></div>
-    </div>
-    <div class="quant-slot"></div>
-    <p class="muted" style="margin:10px 0 0">VRAM = веса + KV-кэш под выбранный контекст + ~${m.overhead_gib} GiB на буферы движка
-      (CUDA-контекст, графы и буфер логитов${m.vocab ? ` — словарь ${fmtK(m.vocab)} токенов` : ''}).
-      ${m.kv_known ? 'KV посчитан по конфигу модели' : 'Конфиг модели недоступен — KV прикинут по числу параметров'};
-      у llama.cpp кэш в q8_0, у vLLM в fp16. При подборе сервера к этой цифре добавляется 10% запаса.</p>
-    ${m.arch_supported === false ? `<p class="warn-text" style="margin:8px 0 0">⚠ Эта сборка не запустится:
+    ${m.arch_supported === false ? `<p class="warn-text">⚠ Эта сборка не запустится:
       файлы записаны с архитектурой «${esc(m.arch)}», а llama.cpp такой не знает — их делали под
       экспериментальную ветку. Возьмите другую GGUF-сборку этой модели${m.arch_near
         ? ` (в метаданных GGUF должна стоять архитектура «${esc(m.arch_near)}»)` : ''}.</p>` : ''}
-    ${m.no_llamacpp && m.arch_supported !== false ? `<p class="warn-text" style="margin:8px 0 0">⚠ Эта сборка
+    ${m.no_llamacpp && m.arch_supported !== false ? `<p class="warn-text">⚠ Эта сборка
       не запустится в llama.cpp — так сказано в её описании: «${esc(m.no_llamacpp)}». Ей нужен
       другой движок; возьмите другую GGUF-сборку этой модели.</p>` : ''}
-    ${m.ctx_max && m.ctx_max > m.ctx ? `<p class="muted" style="margin:6px 0 0">Модель держит
-      ${fmtCtx(m.ctx_max)} контекста, по умолчанию берём ${fmtCtx(m.ctx)}: на полном KV-кэш
-      занял бы ${m.ctx ? Math.round(m.kv_gib * m.ctx_max / m.ctx) : '?'} GiB VRAM. Поднять — поле «контекст» выше, пересчитается сразу.</p>` : ''}
-    ${m.cpu_moe ? `<p class="muted only-clore" style="margin:6px 0 0">Это MoE: ${m.moe.experts} экспертов,
-      на токен работают ${m.moe.active}. Поэтому их можно держать в обычной оперативке и считать
-      на CPU: карта нужна в разы скромнее. Но и скорость падает в разы — на одной и той же
-      RTX 3090 замерено 155 ток/с против 24 при полной выгрузке. Это способ поднять модель,
-      которая иначе не влезает вообще, а не способ сэкономить на той, что влезает.
-      Включается галочкой на вкладке «Сервер».</p>` : ''}
-    ${m.moe && !m.cpu_moe ? `<p class="muted" style="margin:6px 0 0">Это MoE:
-      ${m.moe.experts} экспертов, на токен работают ${m.moe.active} — <b>но на памяти это не
-      экономит</b>. Разреженность сокращает вычисления, а не вес: какие эксперты понадобятся,
-      заранее неизвестно, поэтому ${esc(ENGINE_OF[m.format] || 'vLLM')} держит в VRAM всех.
-      Выгрузить их в оперативку умеет только llama.cpp — то есть нужна GGUF-сборка этой же
-      модели, там на карте останутся единицы гигабайт вместо ${m.vram_gib}.</p>` : ''}`;
+    <div class="grid">
+      ${engineKv}
+      ${kv(`≈ ${sn ? sn.vram_gib : m.vram_gib} ГиБ`, `нужно VRAM${sn ? ' (одна карта)' : ''}`)}
+      ${sn ? kv(`${sn.ram_gb} ГБ`, `нужно RAM (лучше ${sn.ram_good_gb})`) : ''}
+      ${m.cpu_moe && !sn ? `<div class="kv only-clore"><b>≈ ${m.vram_cpu_moe_gib} ГиБ + ${m.ram_gb} ГБ</b><span>VRAM + RAM, если эксперты в RAM</span></div>` : ''}
+      ${kv(`${m.weights_gib} ГиБ`, 'веса (скачать)')}
+      ${kv(`${m.disk_gb} ГБ`, 'нужно диска')}
+      ${kv(fmtCtx(sn && !fullCtxOn() ? (m.strata_ctx || m.ctx) : m.ctx),
+        `контекст${m.ctx_max && m.ctx_max > m.ctx ? ` (модель умеет ${fmtCtx(m.ctx_max)})` : ''}`)}
+    </div>
+    <details class="explain"${opened ? ' open' : ''}>
+      <summary>Подробнее: из чего складывается память</summary>
+      <div class="explain-body">
+        <p>${vramText} KV-кэш — ${m.kv_gib} ГиБ. ${kvSrc}; у llama.cpp кэш в q8_0, у vLLM в fp16.
+          При подборе сервера к этой цифре добавляется 10% запаса.</p>
+        ${m.ctx_max && m.ctx_max > m.ctx ? `<p>Модель держит
+          ${fmtCtx(m.ctx_max)} контекста, по умолчанию берём ${fmtCtx(m.ctx)}: на полном KV-кэш
+          занял бы ${m.ctx ? Math.round(m.kv_gib * m.ctx_max / m.ctx) : '?'} ГиБ VRAM. Поднять — поле «Контекст» выше, пересчитается сразу.</p>` : ''}
+        ${m.cpu_moe && !sn ? `<p class="only-clore">Это MoE: ${m.moe.experts} экспертов,
+          на токен работают ${m.moe.active}. Поэтому их можно держать в обычной оперативке и считать
+          на CPU: карта нужна в разы скромнее. Но и скорость падает в разы — на одной и той же
+          RTX 3090 замерено 155 ток/с против 24 при полной выгрузке. Это способ поднять модель,
+          которая иначе не влезает вообще, а не способ сэкономить на той, что влезает.
+          Включается галочкой на вкладке «Сервер».</p>` : ''}
+        ${m.moe && !m.cpu_moe ? `<p>Это MoE:
+          ${m.moe.experts} экспертов, на токен работают ${m.moe.active} — <b>но на памяти это не
+          экономит</b>. Разреженность сокращает вычисления, а не вес: какие эксперты понадобятся,
+          заранее неизвестно, поэтому ${esc(ENGINE_OF[m.format] || 'vLLM')} держит в VRAM всех.
+          Выгрузить их в оперативку умеет только llama.cpp — то есть нужна GGUF-сборка этой же
+          модели, там на карте останутся единицы гигабайт вместо ${m.vram_gib}.</p>` : ''}
+        <p>Скачиваний на Hugging Face за 30 дней: ${fmtK(m.downloads)}.</p>
+      </div>
+    </details>`;
 
   $('model-card').insertAdjacentHTML('beforeend', localBlock(m));
   const inst = $('model-card').querySelector('.local-install');
   if (inst) inst.onclick = () => installLocal();
-  const sel = quantSelect(m);
-  if (sel) $('model-card').querySelector('.quant-slot').appendChild(sel);
 }
 
 // ───────── серверы ─────────
@@ -707,17 +947,38 @@ function offersSig() {
 }
 
 // Сколько VRAM нужно модели с текущим квантом и режимом
-const needVram = () => (state.model ? (cpuMoeOn() ? state.model.vram_cpu_moe_gib : state.model.vram_gib) : 0);
+const needVram = () => {
+  if (!state.model) return 0;
+  const sn = strataOn() ? strataNeeds() : null;      // у Strata требование своё, в разы меньше
+  return sn ? sn.vram_gib : cpuMoeOn() ? state.model.vram_cpu_moe_gib : state.model.vram_gib;
+};
 // «Мало VRAM» — модель не влезает совсем. Нехватку только под полный контекст показывает
 // бейдж контекста («≈110k из 262k»): контекст движок урежет сам, и сервер рабочий
 const vramShort = (o) => Boolean(state.model) && (o.ctx_est !== undefined ? o.ctx_est === 0
   : Number(o.vram_gb) < needVram());
+// Почему деплой не возьмёт этот сервер из очереди — те же правила, что у него перед арендой.
+// '' — подходит
+function queueProblem(o) {
+  if (o.gone) return 'уже занят или снят с продажи';
+  if (vramShort(o)) return `мало VRAM для этого кванта (нужно ≈${needVram()} ГиБ)`;
+  if (fullCtxOn() && o.ctx_est && o.ctx_est < fullCtx()) {
+    return `полный контекст ${fmtCtx(fullCtx())} не влезает, войдёт ≈${fmtCtx(o.ctx_est)}`;
+  }
+  const cap = Number(priceValue()) || 0;
+  if (cap > 0 && o.price_used > cap) return `дороже вашего потолка $${cap}/ч`;
+  return '';
+}
+
 // Какой контекст модель получит на этом сервере (оценка сервера — та же, что у деплоя).
 // Нативный контекст из карточки модели — потолок, а не обещание: Q8 на 27 ГиБ на карте
 // в 32 ГБ получает ≈110k из 262k, остальное место съедают веса.
 function ctxOnServer(o, plain) {
   if (o.ctx_est === undefined || !state.model) return '';
-  const full = fullCtxOn() ? fullCtx() : state.model.ctx;
+  // Без «только полный контекст» Strata и «эксперты в RAM» сами держат не больше 131k: это
+  // их обычный режим, а не нехватка памяти на сервере
+  const own = state.model.ctx;
+  const full = fullCtxOn() ? fullCtx() : strataOn() ? Math.min(own, state.model.strata_ctx || own)
+    : cpuMoeOn() ? Math.min(own, CAPPED_CTX) : own;
   // Такая же карта с этой моделью уже арендовалась — замер из журнала аренд вместо оценки
   const m = o.measured;
   if (m && m.ctx) {
@@ -733,8 +994,10 @@ function ctxOnServer(o, plain) {
       : '<span class="badge gated" title="после весов модели на кэш контекста не остаётся видеопамяти">контекст: не влезет</span>';
   }
   if (o.ctx_est >= full) {
-    return plain ? `контекст ${fmtCtx(full)} — полный`
-      : `<span class="badge ctx" title="весь контекст модели помещается в видеопамять">контекст ${fmtCtx(full)}</span>`;
+    return plain ? `контекст ${fmtCtx(full)}`
+      : `<span class="badge ctx" title="${full < own
+      ? 'обычный потолок этого режима; весь контекст модели — галочка «только полный контекст»'
+      : 'весь контекст модели помещается в видеопамять'}">контекст ${fmtCtx(full)}</span>`;
   }
   const tip = `на этом сервере войдёт ≈${o.ctx_est.toLocaleString('ru-RU')} токенов из ${full.toLocaleString('ru-RU')}: остальную видеопамять занимают веса. Больше контекста — карта крупнее или квант поменьше`;
   return plain ? `контекст ≈${fmtCtx(o.ctx_est)} из ${fmtCtx(full)}`
@@ -746,153 +1009,150 @@ function refreshOffersView() {
   renderPlan();
 }
 
+// Очередь аренды — чипами: видно порядок, цену и чем убрать лишний
+function queueBox() {
+  if (!state.offers.length) {
+    return `<p class="muted">Можно ничего не выбирать — сервер подберётся сам. Или добавьте в очередь
+      до ${MAX_PICK} серверов: не поднимется первый — деплой возьмёт следующий.</p>`;
+  }
+  return `<div class="queue"><span class="muted">Очередь аренды (${state.offers.length} из ${MAX_PICK})</span>
+    ${state.offers.map((o, i) => `<button class="chip${queueProblem(o) ? ' bad' : ''}" data-drop="${o.id}" title="${esc(queueProblem(o) || 'Убрать из очереди')}"><b>${i + 1}</b>
+      <span>${o.gpu_count}× ${esc(gpuShort(o.gpu))}</span> <span>${fmtUsd(o.price_used)}</span> ✕</button>`).join('')}
+    <button class="link" id="queue-clear">очистить</button></div>`;
+}
+
+function toggleQueue(o) {
+  const place = state.offers.findIndex((p) => p.id === o.id);
+  if (place >= 0) {
+    state.offers.splice(place, 1);
+    toast(`сервер ${o.id} убран из очереди`);
+  } else if (state.offers.length >= MAX_PICK) {
+    return toast(`уже выбрано ${MAX_PICK} серверов — это предел очереди`, true);
+  } else {
+    state.offers.push(o);
+    toast(`сервер ${o.id} — ${state.offers.length}-й в очереди аренды`);
+  }
+  // перерисовываем весь список: номера в очереди сдвигаются у всех выбранных
+  renderOffers();
+  renderPlan();
+}
+
 // Рисует список из того, что уже скачано. Фильтр по имени применяется здесь, а не
-// на сервере: иначе каждая буква в поле «Поиск» дёргала бы маркетплейс Clore заново.
+// на сервере: иначе каждая буква в поле «Поиск» дёргала бы маркетплейс заново.
 function renderOffers() {
   const box = $('offers');
-  const { offers = [], balance_usd, max_hourly_usd, hidden, cpu_moe: byRam }
-    = state.offersData || {};
+  const { offers = [], balance_usd, hidden, cpu_moe: byRam } = state.offersData || {};
   const query = $('f-gpu').value.trim();
   const shown = query ? offers.filter((o) => offerMatches(query, o)) : offers;
+  const wasOpen = box.querySelector('details.mini')?.open;
 
-  // Оплата идёт по часам, поэтому баланс ограничивает не цену сервера, а время работы
-  const limitNote = balance_usd
-    ? `<p class="muted">Баланс $${balance_usd}: оплата списывается по часам, поэтому брать можно
-       любой сервер — вопрос лишь в том, насколько хватит денег. Скрыты только те,
-       на которые не хватает и на час (дороже <b>$${max_hourly_usd}/ч</b>).</p>` : '';
   // Почему список такой короткий: из полутора тысяч свободных серверов до списка
   // доходят десятки, и без этой строки догадаться, какой фильтр ослабить, было нельзя
   const cut = Object.entries(hidden || {}).sort((a, b) => b[1] - a[1]);
-  const hiddenNote = cut.length
-    ? `<p class="muted">Скрыто фильтрами: ${cut.map(([k, v]) => `<b>${v}</b> ${esc(k)}`).join(' · ')}.</p>`
-    : '';
+  const cutTotal = cut.reduce((n, [, v]) => n + v, 0);
   // Чёрный список — не приговор: сервер мог попасть туда из-за разового сбоя,
   // поэтому даём его посмотреть и почистить прямо отсюда
   const banned = (hidden || {})['в чёрном списке'] || 0;
-  const banNote = banned
-    ? `<p class="muted">В чёрном списке <b>${banned}</b> ${banned === 1 ? 'сервер' : 'серверов'} —
-       не поднялись или качали вдвое медленнее заявленного. Через 30 дней (молчавшие — через 7)
-       они вернутся в подбор сами. <a href="#" id="ban-clear">очистить список</a></p>`
-    : '';
-  const foundNote = query
-    ? `<p class="muted">По запросу «${esc(query)}» — <b>${shown.length}</b> из ${offers.length} загруженных.</p>`
-    : '';
+  const hiddenNote = cut.length ? `<details class="mini"${wasOpen ? ' open' : ''}><summary>скрыто фильтрами: ${cutTotal}</summary>
+      <div class="cuts">${cut.map(([k, v]) => `<span><b>${v}</b> <i>${esc(k)}</i></span>`).join('')}</div>
+      ${banned ? `<p class="muted">В чёрном списке — серверы, которые не поднялись или качали вдвое медленнее
+        заявленного. Через 30 дней (молчавшие — через 7) они вернутся в подбор сами.
+        <button class="link" id="ban-clear">очистить список</button></p>` : ''}</details>` : '';
+  // Оплата идёт по часам, поэтому баланс ограничивает не цену сервера, а время работы
+  const balance = balance_usd === undefined ? '' : balance_usd > 0
+    ? `<span>баланс <b>$${balance_usd}</b></span>`
+    : '<span class="warn-text">на балансе пусто — аренда не пройдёт</span>';
+  const count = query ? `${shown.length} из ${offers.length}` : String(shown.length);
+  const head = `<div class="offers-head"><span>подходит серверов: <b>${count}</b></span>${balance}${hiddenNote}</div>`;
   // С экспертами в оперативке карта почти не участвует в генерации, поэтому порядок тут
-  // другой: цена приведена «к токену» через каналы памяти. Без этой строки список
-  // выглядит так, будто он сортирован неправильно — дешёвый сервер стоит не первым.
+  // другой. Без этой строки список выглядит так, будто он отсортирован неправильно
   const ramNote = byRam
     ? `<p class="muted">Эксперты в оперативке: скорость определяет не карта, а пропускная
-       способность RAM, поэтому порядок — по цене <b>за токен</b>, а не за час.
-       Восьмиканальный EPYC обгоняет вдвое более дешёвый двухканальный десктоп.</p>` : '';
-  // Очередь аренды: хост может не поднять контейнер или оказаться занятым к моменту
-  // заказа, и тогда деплой идёт к следующему выбранному — без повторного подбора
-  const queueNote = state.offers.length
-    ? `<p class="muted">Очередь аренды (${state.offers.length} из ${MAX_PICK}):
-       ${state.offers.map((o, i) => `<b>${i + 1})</b> ${o.id} — ${o.gpu_count}× ${esc(o.gpu)}`).join(' · ')}.
-       Беру по порядку: не поднялся первый — пробую следующий.
-       <a href="#" id="queue-clear">очистить</a></p>`
-    : shown.length
-      ? `<p class="muted">Кнопка «В очередь» добавляет сервер в список аренды — можно выбрать
-         до ${MAX_PICK}. Если первый не поднимется, деплой возьмёт второй и так далее.
-         Ничего не выбрано — сервер подберётся автоматически.</p>`
-      : '';
-
+       способность RAM. Восьмиканальный EPYC обгоняет вдвое более дешёвый двухканальный десктоп.</p>` : '';
   const stale = state.offersSig && state.offersSig !== offersSig();
   const staleNote = stale
     ? `<p class="warn-text">⚠ После поиска изменились квант, тип заказа или фильтры — список и цены
-       устарели. <a href="#" id="offers-refresh">Обновить список</a></p>` : '';
-  const shortQ = state.offers.filter(vramShort);
-  const shortNote = shortQ.length
-    ? `<p class="warn-text">⚠ В очереди ${shortQ.map((o) => o.id).join(', ')}: VRAM меньше нужных
-       ≈${needVram()} ГиБ для выбранного кванта — модель там, скорее всего, не поднимется.
-       Уберите ${shortQ.length === 1 ? 'его' : 'их'} или выберите квант меньше.</p>` : '';
-  box.innerHTML = staleNote + shortNote + limitNote + hiddenNote + banNote + ramNote + queueNote + foundNote;
-  const refresh = $('offers-refresh');
-  if (refresh) refresh.onclick = (e) => { e.preventDefault(); loadOffers(); };
-  const queueClear = $('queue-clear');
-  if (queueClear) {
-    queueClear.onclick = (e) => {
-      e.preventDefault();
-      state.offers = [];
-      renderOffers();
-      renderPlan();
-    };
-  }
-  const clearLink = $('ban-clear');
-  if (clearLink) {
-    clearLink.onclick = async (e) => {
-      e.preventDefault();
-      try {
-        await api('/api/blacklist', { clear: true });
-        toast('чёрный список очищен');
-        loadOffers();
-      } catch (err) { toast(err.message, true); }
-    };
-  }
+       устарели. <button class="link" id="offers-refresh">Обновить список</button></p>` : '';
+  const unfit = state.offers.filter(queueProblem);
+  const shortNote = unfit.length
+    ? `<div class="warn-text">⚠ <span>Из очереди не подойдут — деплой их пропустит:</span>
+       <ul class="unfit">${unfit.map((o) => `<li>${o.gpu_count}× ${esc(gpuShort(o.gpu))} · id ${o.id} — <span>${esc(queueProblem(o))}</span></li>`).join('')}</ul>
+       <button class="link" id="queue-unfit">Убрать неподходящие</button></div>` : '';
+  box.classList.remove('loading');
+  box.innerHTML = staleNote + shortNote + queueBox() + head + ramNote;
+  const on = (id, fn) => { const n = $(id); if (n) n.onclick = fn; };
+  on('offers-refresh', () => loadOffers());
+  on('queue-unfit', () => { state.offers = state.offers.filter((o) => !queueProblem(o)); renderOffers(); renderPlan(); });
+  on('queue-clear', () => { state.offers = []; renderOffers(); renderPlan(); });
+  on('ban-clear', async () => {
+    try {
+      await api('/api/blacklist', { clear: true });
+      toast('чёрный список очищен');
+      loadOffers();
+    } catch (err) { toast(err.message, true); }
+  });
+  box.querySelectorAll('[data-drop]').forEach((b) => {
+    b.onclick = () => toggleQueue(state.offers.find((o) => String(o.id) === b.dataset.drop));
+  });
   if (!shown.length) {
     box.insertAdjacentHTML('beforeend', query
-      ? '<p class="muted">под запрос ничего не подошло — очистите поле «Поиск» или смягчите фильтры и нажмите «Найти серверы»</p>'
+      ? '<p class="muted">под запрос ничего не подошло — очистите поле «Поиск» или смягчите фильтры</p>'
       : '<p class="muted">подходящих серверов нет — ослабьте фильтры (VRAM, цена, сеть) или пополните баланс</p>');
     return;
   }
-  shown.slice(0, OFFERS_SHOWN).forEach((o, i) => {
-    const item = el('div', 'item');
-    const place = state.offers.findIndex((p) => p.id === o.id);   // -1 = не в очереди
-    if (place >= 0) item.classList.add('sel');
-    const pay = o.pay_amount_used ? `списание ${fmtCoin(o.pay_amount_used, o.pay_currency_used)}/сутки` : '';
-    const split = vllmSplit(o.gpu_count);   // пусто, если модель не на vLLM или раскладка обычная
-    item.innerHTML = `<div class="main">
-        <div class="name">${o.gpu_count}× ${esc(o.gpu)}
-          ${o.arch ? `<span class="badge ${o.gpu_ok === false ? 'gated' : o.gpu_note ? 'warn' : ''}">${esc(o.arch)}</span>` : ''}
-          <span class="muted">· id ${o.id}</span></div>
-        <div class="meta">${o.vram_gb} GiB VRAM · ${o.ram_gb} GB RAM${
-            // Каналы памяти показываем только в режиме выгрузки: там от них напрямую
-            // зависит скорость генерации, в остальных случаях это лишняя цифра
-            byRam && o.ram_channels ? ` <b>${o.ram_channels}-канальная</b>` : ''
-          } · диск ${o.disk_gb || '?'} GB ·
-          ↓${Math.round(o.net_down)} Mbps${
-            // Clore показывает последний замер, а он бывает разовым всплеском: считаем по
-            // медиане истории и показываем её, когда она заметно ниже заявленного
-            o.net_down_est && o.net_down > o.net_down_est * 1.3
-              ? ` <span class="warn-text">(по истории ~${Math.round(o.net_down_est)})</span>` : ''
-          }${o.download_hours ? ` · качать ~${o.download_hours} ч` : ''} ·
-          макс. аренда ${o.mrl_hours ?? '?'} ч${pay ? ' · ' + pay : ''}${
-            o.hours_affordable ? ` · <b>баланса хватит на ~${o.hours_affordable} ч</b>` : ''}<br>
-          надёжность хоста ${(o.reliability * 100).toFixed(1)}%${o.rating_count ? ` · рейтинг ${o.rating.toFixed(1)} (${o.rating_count})` : ''}</div>
-        ${o.gpu_note ? `<div class="why ${o.gpu_ok === false ? 'warn-text' : ''}">${esc(o.gpu_note)}</div>` : ''}
-      </div>
-      <div class="side">
-        ${i === 0 ? `<span class="badge">${$('f-sort').value === 'value' && o.tps_per_usd ? 'лучшая цена/скорость' : 'лучшая цена'}</span>` : ''}
-        ${place >= 0 ? `<span class="badge tier">${place + 1}-й в очереди</span>` : ''}
-        ${ctxOnServer(o)}
-        ${vramShort(o) ? `<span class="badge gated" title="нужно ≈${needVram()} ГиБ для выбранного кванта">мало VRAM</span>` : ''}
-        ${split}
-        <span class="tps" title="Оценка скорости генерации для выбранной модели и кванта: пропускная способность памяти карт / объём весов, читаемых на токен. Сверена с живыми замерами (±10%)">${
-          o.tps_est ? `≈${Math.round(o.tps_est)} ток/с<small>${o.tps_per_usd} за $1/ч</small>` : 'скорость ?'}</span>
-        <b>${fmtUsd(o.price_used)}</b>
-        <button>${place >= 0 ? 'Убрать' : 'В очередь'}</button>
-      </div>`;
-    item.querySelector('button').onclick = () => {
-      if (place >= 0) {
-        state.offers.splice(place, 1);
-        toast(`сервер ${o.id} убран из очереди`);
-      } else if (state.offers.length >= MAX_PICK) {
-        return toast(`уже выбрано ${MAX_PICK} серверов — больше Clore пробовать не станем`, true);
-      } else {
-        state.offers.push(o);
-        toast(`сервер ${o.id} — ${state.offers.length}-й в очереди аренды`);
-      }
-      // перерисовываем весь список: номера в очереди сдвигаются у всех выбранных
-      renderOffers();
-      renderPlan();
-    };
-    box.appendChild(item);
-  });
+  shown.slice(0, OFFERS_SHOWN).forEach((o, i) => box.appendChild(offerItem(o, i, byRam)));
   if (shown.length > OFFERS_SHOWN) {
     box.insertAdjacentHTML('beforeend',
       `<p class="muted">показаны ${OFFERS_SHOWN} самых выгодных из ${shown.length} —
        уточните запрос в поле «Поиск»</p>`);
   }
+}
+
+// Строка сервера: колонки стоят друг под другом, чтобы серверы можно было сравнивать взглядом
+function offerItem(o, i, byRam) {
+  const place = state.offers.findIndex((p) => p.id === o.id);   // -1 = не в очереди
+  const item = el('div', 'item offer' + (place >= 0 ? ' sel' : ''));
+  const facts = [
+    `${o.vram_gb} ГиБ VRAM`,
+    `${o.ram_gb} ГБ RAM`,
+    // Каналы памяти показываем только в режиме выгрузки: там от них напрямую
+    // зависит скорость генерации, в остальных случаях это лишняя цифра
+    byRam && o.ram_channels ? `<b>${o.ram_channels}-канальная</b>` : '',
+    `диск ${o.disk_gb || '?'} ГБ`,
+    `↓${Math.round(o.net_down)} Мбит/с`,
+    // площадка показывает последний замер, а он бывает разовым всплеском: считаем по
+    // медиане истории и показываем её, когда она заметно ниже заявленного
+    o.net_down_est && o.net_down > o.net_down_est * 1.3
+      ? `<b class="warn-text">по истории ~${Math.round(o.net_down_est)}</b>` : '',
+    o.download_hours ? `скачает за ~${fmtHours(o.download_hours)}` : '',
+  ];
+  const host = [
+    `надёжность ${(o.reliability * 100).toFixed(1)}%`,
+    o.rating_count ? `рейтинг ${o.rating.toFixed(1)} (${o.rating_count})` : '',
+    `аренда до ${o.mrl_hours != null ? fmtHours(o.mrl_hours) : '?'}`,
+    o.hours_affordable ? `баланса хватит на ~${fmtHours(o.hours_affordable)}` : '',
+    `id ${o.id}`,
+  ];
+  const seg = (list) => list.filter(Boolean).map((x) => `<span>${x}</span>`).join('');
+  const pay = o.pay_amount_used ? `списание ${fmtCoin(o.pay_amount_used, o.pay_currency_used)}/сутки` : '';
+  item.innerHTML = `<div class="main">
+      <div class="name">${o.gpu_count}× ${esc(gpuShort(o.gpu))}
+        ${o.arch ? `<span class="badge ${o.gpu_ok === false ? 'gated' : o.gpu_note ? 'warn' : 'neutral'}">${esc(o.arch)}</span>` : ''}
+        ${i === 0 ? `<span class="badge best">${$('f-sort').value === 'value' && o.tps_per_usd ? 'лучшая цена/скорость' : 'лучшая цена'}</span>` : ''}
+        ${place >= 0 ? `<span class="badge tier">${place + 1}-й в очереди</span>` : ''}</div>
+      <div class="meta seg">${seg(facts)}</div>
+      <div class="meta seg">${seg(host)}</div>
+      ${o.gpu_note ? `<div class="why ${o.gpu_ok === false ? 'warn-text' : ''}">${esc(o.gpu_note)}</div>` : ''}
+    </div>
+    <div class="c-ctx">${ctxOnServer(o)}
+      ${vramShort(o) ? `<span class="badge gated" title="нужно ≈${needVram()} ГиБ для выбранного кванта">мало VRAM</span>` : ''}
+      ${vllmSplit(o.gpu_count)}</div>
+    <div class="tps" title="Оценка скорости генерации для выбранной модели и кванта: пропускная способность памяти карт / объём весов, читаемых на токен. Сверена с живыми замерами (±10%)">${
+      o.tps_est ? `<b>≈${Math.round(o.tps_est)} ток/с</b><small>${o.tps_per_usd} за $1/ч</small>` : 'скорость ?'}</div>
+    <div class="price"${pay ? ` title="${esc(pay)}"` : ''}><b>${fmtUsd(o.price_used)}</b><small>${o.price_used ? `≈$${(o.price_used * 24).toFixed(2)} в сутки` : ''}</small></div>
+    <button class="${place >= 0 ? '' : 'primary-line'}">${place >= 0 ? 'Убрать' : 'В очередь'}</button>`;
+  item.querySelector('button').onclick = () => toggleQueue(o);
+  return item;
 }
 
 // Выгрузка экспертов в оперативку доступна только у MoE-моделей на llama.cpp.
@@ -917,7 +1177,7 @@ function tokenRead() {
 // Strata: модели его архитектур идут на нём, если пользователь не выбрал llama.cpp.
 // На своём ПК — всегда llama.cpp (Strata ставится только на арендованный сервер).
 function enginePref() {
-  return localStorage.getItem('enginePref') || state.env?.settings?.ENGINE_PREF?.value || 'auto';
+  return state.enginePick || state.env?.settings?.ENGINE_PREF?.value || 'auto';
 }
 // Пойдёт ли модель на Strata при аренде сервера (без учёта режима «Сервер / Мой ПК»)
 function strataFor(m) {
@@ -974,7 +1234,11 @@ async function loadOffers() {
   const price = priceValue();
   if (Number.isNaN(price)) return toast('«Цена ≤ $/ч» — число, например 0.5', true);
   const my = nextReq('offers');
-  box.innerHTML = `<p class="muted">запрашиваю маркетплейс ${esc(providerTitle())}… <span id="offers-wait"></span></p>`;
+  // уже показанный список оставляем на месте (приглушённым): фильтры меняют часто, и
+  // пропадающая на каждую правку страница мешает сравнивать
+  const waitNote = `<p class="muted" id="offers-status">запрашиваю маркетплейс ${esc(providerTitle())}… <span id="offers-wait"></span></p>`;
+  $('offers-status')?.remove();
+  if (state.offersData) { box.classList.add('loading'); box.insertAdjacentHTML('afterbegin', waitNote); } else box.innerHTML = waitNote;
   busy($('btn-offers'), true, 'ищу…');
   // Clore иногда отвечает десятками секунд (лимит запросов, повторы) — показываем,
   // что запрос жив, и не ждём бесконечно
@@ -1013,6 +1277,7 @@ async function loadOffers() {
     }
     if (price) q.set('max_price', price);
     q.set('provider', state.provider);
+    if (state.offers.length) q.set('picked', state.offers.map((o) => o.id).join(','));
     const data = await api('/api/offers?' + q, null, OFFERS_TIMEOUT_MS);
     if (!isLatest('offers', my)) return;      // фильтры успели поменять и запросить снова
     state.offersData = data;
@@ -1020,14 +1285,17 @@ async function loadOffers() {
     // Цена и доступность могли измениться — подтягиваем свежие данные для уже выбранных.
     // Пропавших из выборки не выбрасываем: сервер мог просто не пройти новые фильтры,
     // а очередь задал пользователь, и чистить её за него незачем
-    const fresh = new Map((state.offersData.offers || []).map((o) => [o.id, o]));
-    state.offers = state.offers.map((o) => fresh.get(o.id) || o);
+    // Оценку (контекст, хватит ли памяти) сервер присылает и для них: она зависит от кванта
+    const fresh = new Map([...(data.offers || []), ...(data.picked || [])].map((o) => [o.id, o]));
+    state.offers = state.offers.map((o) => fresh.get(o.id) || { ...o, gone: Boolean(data.picked) });
     renderOffers();
     renderPlan();
   } catch (e) {
     if (isLatest('offers', my)) {
       // совет про блокировку уместен только для сетевых сбоев, а не для ошибки в фильтре
       const net = /Clore|нет ответа|fetch/i.test(e.message);
+      box.classList.remove('loading');
+      state.offersData = null;
       box.innerHTML = `<p class="muted">ошибка: ${esc(e.message)}${net
         ? '. Не нажимайте «Найти» повторно сразу: частые запросы продлевают блокировку Clore.' : ''}</p>`;
     }
@@ -1040,40 +1308,86 @@ async function loadOffers() {
 // не перезапрашиваем; если поиск уже идёт — не дублируем его
 function autoOffers() {
   if (state.where !== 'clore' || Number($('btn-offers').dataset.busy || 0) > 0) return;
+  if (state.env && !providerReady()) {        // без ключа запрос кончился бы ошибкой
+    $('offers').innerHTML = `<p class="muted">Чтобы увидеть серверы, вставьте API-ключ ${esc(providerTitle())} на вкладке «Настройки».</p>`;
+    return;
+  }
   if (state.offersData && state.offersSig === offersSig()) return;
   if (Number.isNaN(priceValue())) return;     // в поле цены ошибка — пусть исправят сами
   loadOffers();
 }
 
+// Поправили фильтр — список обновляется сам. Маркетплейс у сервера уже скачан и держится
+// свежим, так что лишних запросов к площадке это не добавляет; пауза — на случай, если
+// меняют несколько полей подряд
+let offersTimer = null;
+function scheduleOffers() {
+  refreshOffersView();
+  clearTimeout(offersTimer);
+  offersTimer = setTimeout(() => {
+    if (state.where !== 'clore' || activeTab() !== 'server' || !providerReady()) return;
+    if (state.env?.clore_blocked > 0 || Number.isNaN(priceValue()) || state.offersSig === offersSig()) return;
+    loadOffers();
+  }, 500);
+}
+
+// Свёрнутые фильтры не должны действовать незаметно: перечисляем их в заголовке
+function moreFiltersNote() {
+  const v = (id) => $(id).value.trim();
+  const parts = [];
+  if (Number(v('f-disk'))) parts.push(`диск ≥ ${v('f-disk')} ГБ`);
+  if (Number(v('f-ram'))) parts.push(`RAM ≥ ${v('f-ram')} ГБ`);
+  if (Number(v('f-net'))) parts.push(`сеть ≥ ${v('f-net')} Мбит/с`);
+  if ($('f-old-gpu').checked) parts.push('старые GPU');
+  $('more-filters-sum').innerHTML = parts.map((x) => `<span>${esc(x)}</span>`).join('');
+}
+
 // ───────── план деплоя ─────────
 function renderPlan() {
   updateStepNav();       // план меняется вместе с выбором модели и очереди — и готовность этапа
+  moreFiltersNote();
   const m = state.model, queue = state.offers;
-  if (!m) { $('plan').innerHTML = '<p class="muted">Шаг 1: выберите модель на вкладке «Модель».</p>'; return; }
-  $('need').innerHTML = `Модель <code>${esc(m.repo_id)}</code>: нужно ≈${m.vram_gib} GiB VRAM и ${m.disk_gb} GB диска, качать ${m.weights_gib} GiB.`
+  $('server-where').textContent = `· ${providerTitle()}`;
+  $('d-race-box').classList.toggle('hidden', queue.length < 2);
+  if (!m) {
+    $('need').textContent = 'Сначала выберите модель — требования к VRAM и диску подставятся сами.';
+    $('plan').innerHTML = '<p class="muted">Сначала выберите модель. <button class="link" data-go="model">Перейти к выбору</button></p>';
+    $('plan').querySelector('[data-go]').onclick = () => goStep('model');
+    return;
+  }
+  const sn = strataOn() ? strataNeeds() : null;
+  const ram = sn ? sn.ram_gb : cpuMoeOn() ? m.ram_gb : 0;
+  $('need').innerHTML = `<b>${esc(m.repo_id)}</b> <span>нужно ≈${needVram()} ГиБ VRAM${sn ? ' на одной карте' : ''}</span>${ram
+    ? ` <span>${ram} ГБ RAM</span>` : ''} <span>${m.disk_gb} ГБ диска</span> <span>скачать ${m.weights_gib} ГиБ</span>`
     + (m.access && m.access.ok === false
-      ? `<br><span class="warn-text">⚠ Модель закрытая, доступа у вашего HF_TOKEN нет — деплой остановится до аренды.
+      ? `<p class="warn-text">⚠ Модель закрытая, доступа у вашего HF_TOKEN нет — деплой остановится до аренды.
          Примите условия: <a href="${esc(m.access.url)}" target="_blank" rel="noreferrer">${esc(m.access.url)}</a>
-         (подробности — в карточке на вкладке «Модель»).</span>` : '');
+         (подробности — в карточке на вкладке «Модель»).</p>` : '');
   // Очередь показываем целиком: платным окажется только тот сервер, который поднимется,
   // но знать заранее, куда уйдёт деплой после первого отказа, полезно
   const race = $('d-race').checked && queue.length > 1;
+  const sum = queue.reduce((n, o) => n + (o.price_used || 0), 0);
   const servers = queue.length
-    ? `<div class="muted" style="margin-top:6px">${race
+    ? `<div class="muted" style="margin-top:8px">${race
         ? `арендую все ${queue.length} сразу и ставлю параллельно — оставлю тот, где модель поднимется
            первой, остальные отменю:`
-        : 'очередь аренды — пробую по порядку, пока один не поднимется:'}</div>
-       <ol class="muted plan-queue">${queue.map((o) => `<li>сервер ${o.id}:
-         ${o.gpu_count}× ${esc(o.gpu)}, ${o.vram_gb} GiB VRAM, ${fmtUsd(o.price_used)}${
-           ctxOnServer(o, true) ? ', ' + ctxOnServer(o, true) : ''}${vramShort(o)
-           ? ` <span class="warn-text">— мало VRAM для этого кванта (нужно ≈${needVram()} ГиБ)</span>` : ''}</li>`).join('')}</ol>
+        : queue.length > 1 ? 'пробую по порядку, пока один не поднимется:' : 'сервер:'}</div>
+       <ol class="plan-queue">${queue.map((o) => `<li><b>${o.gpu_count}× ${esc(gpuShort(o.gpu))}</b>
+         <span class="muted seg"><span>${o.vram_gb} ГиБ VRAM</span><span>${fmtUsd(o.price_used)}</span>${
+           ctxOnServer(o, true) ? `<span>${ctxOnServer(o, true)}</span>` : ''}<span>id ${o.id}</span></span>${queueProblem(o)
+           ? ` <span class="warn-text">⛔ <span>${esc(queueProblem(o))}</span></span>` : ''}</li>`).join('')}</ol>
        ${state.offersSig && state.offersSig !== offersSig()
          ? '<div class="warn-text">⚠ цены в очереди — с прошлого поиска, а фильтры с тех пор менялись</div>' : ''}`
-    : '<div class="muted" style="margin-top:6px">сервер не выбран — возьму самый выгодный из подходящих автоматически</div>';
+    : '<div class="muted" style="margin-top:8px">Сервер не выбран — возьму самый выгодный из подходящих.</div>';
+  const cost = !queue.length ? '' : race
+    ? `<div class="plan-price"><b>${fmtUsd(sum)}</b> <span class="muted">пока ставятся все ${queue.length}, потом — цена одного</span></div>`
+    : `<div class="plan-price"><b>${fmtUsd(queue[0].price_used)}</b> <span class="muted">≈$${((queue[0].price_used || 0) * 24).toFixed(2)} в сутки</span></div>`;
   $('plan').innerHTML = `
-    <div><b>${esc(m.repo_id)}</b> · ${esc(m.format)} → ${esc(effEngine() || m.engine)} · контекст ${fmtCtx(strataOn() ? (m.strata_ctx || m.ctx) : m.ctx)}</div>
-    ${servers}
-    <div class="muted">тип заказа: ${esc($('order-type').value)} · оплата: автоматически USDC, BTC или CLORE по курсу</div>`;
+    <div class="row between"><div><b>${esc(m.repo_id)}</b>
+      <div class="muted seg"><span>${esc(m.format)} → ${esc(engineName(effEngine() || m.engine))}</span>
+        <span>контекст ${fmtCtx(fullCtxOn() ? fullCtx() : strataOn() ? (m.strata_ctx || m.ctx) : m.ctx)}</span>
+        <span>тип заказа: ${esc($('order-type').value)}</span></div></div>${cost}</div>
+    ${servers}`;
 }
 
 // ───────── деплой ─────────
@@ -1081,6 +1395,21 @@ async function startDeploy(dryRun) {
   if (!state.model) return toast('сначала выберите модель', true);
   const price = priceValue();
   if (Number.isNaN(price)) return toast('«Цена ≤ $/ч» на вкладке «Сервер» — число, например 0.5', true);
+  if (state.env && !providerReady()) { openSetting(state.providers.find((p) => p.id === state.provider)?.key || 'CLORE_API_KEY'); return toast(`сначала вставьте API-ключ ${providerTitle()}`, true); }
+  // Очередь собирали под другой квант, контекст или фильтры — сначала пересчитываем её. Иначе
+  // деплой отверг бы серверы сам, уже после запуска
+  if (state.offers.length && state.offersSig !== offersSig()) {
+    busy(dryRun ? $('btn-dry') : $('btn-deploy'), true, 'сверяю очередь…');
+    try { await loadOffers(); } finally { busy(dryRun ? $('btn-dry') : $('btn-deploy'), false); }
+  }
+  if (state.offers.length && state.offers.every(queueProblem)) {
+    return toast(`ни один сервер очереди не подходит: ${queueProblem(state.offers[0])}. Выберите другие на вкладке «Сервер»`
+      + (fullCtxOn() ? ', квант поменьше или снимите «только полный контекст»' : ' или квант поменьше'), true);
+  }
+  // переспрашиваем только там, где платить придётся сразу за несколько серверов
+  const race = $('d-race').checked && state.offers.length > 1;
+  if (!dryRun && race && !confirm(`Арендовать сразу ${state.offers.length} серверов? Пока модель ставится, оплачиваются все: ${
+    fmtUsd(state.offers.reduce((n, o) => n + (o.price_used || 0), 0))}. Останется самый быстрый, остальные отменятся.`)) return;
   const btn = dryRun ? $('btn-dry') : $('btn-deploy');
   busy(btn, true, dryRun ? 'проверяю…' : 'запускаю…');
   try {
@@ -1107,7 +1436,7 @@ async function startDeploy(dryRun) {
       cpu_moe: cpuMoeOn(),
       // движок явно: иначе деплой выбрал бы Strata, даже если в карточке стоит llama.cpp
       engine: state.model?.strata ? (strataOn() ? 'strata' : 'llamacpp') : '',
-      race: $('d-race').checked && state.offers.length > 1,
+      race,
       force: $('d-force').checked,
       dry_run: !!dryRun,
     });
@@ -1131,6 +1460,30 @@ function renderJobPill(j) {
   }
 }
 
+// Лог прокручивается за новыми строками, только пока человек сам внизу. Раньше его
+// отбрасывало в конец каждые 2.5 с — прочитать ошибку выше по логу было нельзя
+state.logStick = true;
+$('job-log').addEventListener('scroll', () => {
+  const b = $('job-log');
+  if (b.clientHeight) state.logStick = b.scrollHeight - b.scrollTop - b.clientHeight < 40;
+});
+function stickLog() {
+  const b = $('job-log');
+  if (state.logStick) b.scrollTop = b.scrollHeight;
+}
+
+// Одной строкой над логом: что происходит сейчас или чем кончилось
+function renderJobNow(j) {
+  const box = $('job-now');
+  const last = (j.log[j.log.length - 1] || '').replace(/^\d\d:\d\d:\d\d\s+/, '');
+  let cls = '', html = '';
+  if (j.running) { cls = 'run'; html = `<span class="spin"></span><span data-no-i18n>${esc(last || '…')}</span>`; }
+  else if (j.error) { cls = 'bad'; html = `<b>Не получилось:</b> <span>${esc(j.error)}</span>`; }
+  else if (j.result?.status === 'ready') { cls = 'ok'; html = `<b>Модель готова.</b> <span>Подключите её кнопками в карточке «Текущий сервер».</span>`; }
+  box.className = 'job-now ' + cls + (html ? '' : ' hidden');
+  if (box.dataset.raw !== html) { box.dataset.raw = html; box.innerHTML = html; }
+}
+
 function pollJob() {
   clearInterval(state.polling);
   let fails = 0;
@@ -1140,20 +1493,27 @@ function pollJob() {
       const j = await api('/api/job', null, 8000);
       fails = 0;
       state.jobRunning = j.running;
+      state.jobPrev = j.prev_order || '';     // сервер, работавший до этого деплоя
       renderJobPill(j);
       // Ссылки в логе кликабельны: при ошибках туда пишется, куда идти (страница модели,
       // токены Hugging Face). Текст экранируем, ссылкой делаем только http(s)-адрес
       const logBox = $('job-log');
       const logText = j.log.length ? j.log.join('\n') : '— ещё не запускалось —';
-      if (logBox.dataset.raw !== logText) {
+      const sel = window.getSelection();
+      const reading = sel && !sel.isCollapsed && logBox.contains(sel.anchorNode);  // выделяет текст
+      if (logBox.dataset.raw !== logText && !reading) {
         logBox.dataset.raw = logText;
         logBox.innerHTML = esc(logText).replace(/https?:\/\/[^\s<>"'«»]*[^\s<>"'«».,;:)]/g,
           (u) => `<a href="${u}" target="_blank" rel="noreferrer">${u}</a>`);
       }
-      logBox.scrollTop = logBox.scrollHeight;
+      stickLog();
+      renderJobNow(j);
+      $('page-deploy').classList.toggle('running', j.running);
       $('job-elapsed').textContent = j.running ? `· идёт ${Math.floor(j.elapsed / 60)} мин ${j.elapsed % 60} с` : '';
       $('btn-deploy').disabled = j.running;
       $('btn-dry').disabled = j.running;
+      $('btn-p-deploy').disabled = j.running;
+      $('btn-p-dry').disabled = j.running;
       const stopBtn = $('btn-job-stop');
       stopBtn.classList.toggle('hidden', !j.running);
       // Пока поток деплоя отменяет то, что успел арендовать, кнопка показывает это,
@@ -1197,6 +1557,7 @@ function pollJob() {
 async function loadOrders() {
   const box = $('orders');
   box.innerHTML = '<p class="muted">загружаю…</p>';
+  $('orders-title').textContent = `Мои заказы · ${providerTitle()}`;
   loadIdleNote();
   try {
     const { orders } = await api(withProvider('/api/orders'));
@@ -1205,13 +1566,14 @@ async function loadOrders() {
     orders.forEach((o) => {
       const item = el('div', 'item');
       item.innerHTML = `<div class="main">
-          <div class="name">заказ ${o.id} <span class="muted">· сервер ${o.server}${o.gpu ? ` · ${o.gpu_count}× ${esc(o.gpu)}` : ''}</span></div>
+          <div class="name">заказ ${o.id} <span class="muted">· сервер ${o.server}${o.gpu ? ` · ${o.gpu_count}× ${esc(gpuShort(o.gpu))}` : ''}</span>
+            ${String(o.id) === String(state.env?.current?.order) ? '<span class="badge best">текущий</span>' : ''}</div>
           <div class="meta">${esc(o.image || '')} · ${fmtUsd(o.price_usd)}${o.price != null ? ` (${fmtCoin(o.price, o.currency)}/сутки)` : ''}${o.spot ? ' · spot' : ''}
             ${o.spend_usd != null ? ` · потрачено $${o.spend_usd.toFixed(2)}` : (o.spend != null ? ` · потрачено ${fmtCoin(o.spend, o.currency)}` : '')}<br>
             ${o.api_url ? `API: <code>${esc(o.api_url)}</code>` : 'порты ещё не проброшены'}</div>
         </div>
         <div class="side">
-          ${o.api_url ? '<button data-act="use">Использовать</button>' : ''}
+          ${o.api_url && String(o.id) !== String(state.env?.current?.order) ? '<button data-act="use">Использовать</button>' : ''}
           <button class="danger" data-act="cancel">Отменить</button>
         </div>`;
       const use = item.querySelector('[data-act="use"]');
@@ -1313,7 +1675,7 @@ async function cancelOrder(order, btn) {
       ? 'деплой ещё не арендовал сервер — чтобы прервать его, нажмите «Остановить деплой»'
       : 'нет активного заказа', true);
   }
-  const ofJob = state.jobRunning && String(id) === String(state.env?.current?.order);
+  const ofJob = state.jobRunning && String(id) === String(state.env?.current?.order) && String(id) !== state.jobPrev;
   if (!confirm(`Отменить заказ ${id}?${ofJob ? ' Это сервер идущего деплоя — деплой остановится.' : ''}
 Сервер освободится, скачанная модель будет удалена.`)) return;
   busy(btn, true, 'отменяю…');
@@ -1334,6 +1696,21 @@ async function cancelOrder(order, btn) {
 // Второе: пустое значение раньше отбрасывалось целиком. Для секретов это правильно
 // (показать их нечем, поэтому пусто = «не менять»), а для обычных полей пустота — это
 // значение: именно так очищают список исключённых регионов.
+// Есть ли в полях настроек то, чего ещё нет в .env
+function settingsDirty() {
+  return Object.entries(state.env?.settings || {}).some(([k, meta]) => {
+    const input = $('s-' + k);
+    if (!input || !$('page-settings').contains(input)) return false;
+    const v = input.value.trim();
+    return input.type === 'password' || meta.secret ? Boolean(v) : v !== (meta.value || '');
+  });
+}
+function updateSaveBar() {
+  const dirty = settingsDirty();
+  $('save-bar').classList.toggle('dirty', dirty);
+  $('save-note').textContent = dirty ? 'есть несохранённые изменения' : '';
+}
+
 async function saveSettings() {
   const body = {};
   let changed = false;
@@ -1351,15 +1728,22 @@ async function saveSettings() {
       if (v !== (meta.value || '')) changed = true;
     }
   }
-  if (!changed) return toast('нечего сохранять', true);
+  if (!changed) return toast('всё уже сохранено');
   busy($('btn-save'), true, 'сохраняю…');
   try {
     const r = await api('/api/settings', body);
     // чистим только поля-пароли: остальные показывают текущее значение, и стирать его
     // после сохранения нельзя — иначе очищенным выглядит то, что мы только что записали
-    Object.keys(body).forEach((k) => { if ($('s-' + k).type === 'password') $('s-' + k).value = ''; });
-    $('save-note').textContent = 'сохранено: ' + r.saved.join(', ');
+    // Сгенерированный ключ виден текстом — после сохранения тоже прячем: скопировать его
+    // можно в карточке «Текущий сервер»
+    Object.keys(body).forEach((k) => {
+      const input = $('s-' + k);
+      if (input.type === 'password' || state.env.settings[k]?.secret) { input.type = 'password'; input.value = ''; }
+    });
+    if (body.ENGINE_PREF !== undefined && body.ENGINE_PREF !== (state.env.settings.ENGINE_PREF?.value || '')) state.enginePick = null;
     await loadState();
+    updateSaveBar();
+    if (state.model) { renderModelCard(state.model); applyNeed(); }
     toast('настройки записаны в .env');
   } catch (e) { toast(e.message, true); }
   finally { busy($('btn-save'), false); }
@@ -1472,7 +1856,7 @@ function localBlock(m) {
   const head = `<div class="row" style="gap:8px">${fitBadge(f)}<span>${esc(f.text || '')}</span></div>`;
   if (!f.options?.length) return `<div class="local-fit only-pc"><h2>На этом ПК</h2>${head}</div>`;
   const rows = f.options.map((r) => `<tr class="${f.best && r.path === f.best.path ? 'best' : ''}">
-      <td>${esc(r.label)}</td><td>${r.weights_gib} ГиБ</td>
+      <td>${esc(quantName(r.label))}</td><td>${r.weights_gib} ГиБ</td>
       <td>${r.mode ? esc(MODE_NAME[r.mode]) : '<span class="warn-text">не влезет</span>'}</td>
       <td>${r.ctx ? fmtCtx(r.ctx) : '—'}</td>
       <td>${r.mode ? `${r.vram_gib} / ${r.ram_gib}` : '—'}</td>
@@ -1542,7 +1926,7 @@ async function scanPc() {
     lists.forEach((l) => l.families.forEach((fam) => fam.models.forEach((m) => m.variants.forEach((v) => {
       if (m.run || v.format !== 'gguf' || seen.has(v.repo_id)) return;
       seen.add(v.repo_id);
-      items.push({ title: m.title, repo: v.repo_id });
+      items.push({ title: m.title, repo: v.repo_id, ctx: m.ctx });
     }))));
     let done = 0;
     const note = () => { $('pc-scan-note').textContent = `проверено ${done} из ${items.length}`; };
@@ -1569,7 +1953,7 @@ async function scanPc() {
         row.querySelector('button').onclick = () => {
           $('model-ref').value = r.repo;
           document.querySelector('.tab[data-tab="model"]').click();
-          pickModel();
+          pickModel({ ctx: r.ctx || '' });
           window.scrollTo({ top: 0, behavior: 'smooth' });
         };
         g.appendChild(row);
@@ -1594,6 +1978,7 @@ function setWhere(w) {
   const active = document.querySelector('.tab.active');
   if (active && getComputedStyle(active).display === 'none') document.querySelector('.tab[data-tab="model"]').click();
   updateStepNav();
+  renderSetup();
   if (w === 'pc') {
     if (!state.pc) loadPc();
     loadLocal();
@@ -1649,9 +2034,6 @@ async function claudeTo(target, where, box, btn) {
       </div>`;
       box.querySelector('[data-desktop-off]').onclick = () => claudeDesktopOff(box);
     }
-    box.querySelectorAll('.copy').forEach((n) => (n.onclick = () => {
-      navigator.clipboard.writeText(n.dataset.copy || ''); toast('скопировано');
-    }));
   } catch (e) { toast(e.message, true); } finally { busy(btn, false); }
 }
 
@@ -1740,17 +2122,11 @@ function renderLocal(s) {
       <div id="local-claude"></div>`;
     if (claudeKeep) {
       $('local-claude').innerHTML = claudeKeep;
-      $('local-claude').querySelectorAll('.copy').forEach((n) => (n.onclick = () => {
-        navigator.clipboard.writeText(n.dataset.copy || ''); toast('скопировано');
-      }));
       const off = $('local-claude').querySelector('[data-desktop-off]');
       if (off) off.onclick = () => claudeDesktopOff($('local-claude'));
     }
     $('btn-local-cc').onclick = (e) => claudeTo('cli', 'local', $('local-claude'), e.target);
     $('btn-local-cd').onclick = (e) => claudeTo('desktop', 'local', $('local-claude'), e.target);
-    box.querySelectorAll('.copy').forEach((n) => (n.onclick = () => {
-      navigator.clipboard.writeText(n.dataset.copy || ''); toast('скопировано');
-    }));
     $('btn-local-bench').onclick = async (e) => {
       busy(e.target, true, 'гоняю…');
       try {
@@ -1779,7 +2155,8 @@ function renderLocal(s) {
   $('local-models').innerHTML = ms.length ? '' : `<p class="muted">Пока ничего. Каталог: <code>${esc(s.dir)}</code></p>`;
   ms.forEach((m) => {
     const row = el('div', 'variant');
-    row.innerHTML = `<b>${esc(m.repo)}</b><span class="muted">${m.files.map(esc).join(', ')} · ${m.gib} ГиБ</span>
+    row.innerHTML = `<b>${esc(m.repo)}</b><span class="muted">${m.files.map(esc).join(', ')} · ${m.gib} ГиБ</span>${m.partial_gib
+      ? `<span class="badge warn">недокачано: ${m.partial_gib} ГиБ</span>` : ''}
       <button class="danger">Удалить</button>`;
     row.querySelector('button').onclick = async (e) => {
       if (state.localJob?.running) return toast('идёт установка — удалять модели можно после неё', true);
@@ -1827,23 +2204,29 @@ function pollLocal() {
   localPoll = setInterval(tick, 2000);
 }
 
+// ───────── цвета ─────────
+// Тему хранит браузер. Списки, флажки и полосы прокрутки браузер рисует сам — светлыми или
+// тёмными, и узнаёт это из color-scheme: считаем по яркости фона, чтобы подошла любая тема
+function applyTheme(name) {
+  const root = document.documentElement;
+  root.dataset.theme = name;
+  const probe = getComputedStyle(document.body).backgroundColor.match(/\d+/g).map(Number);
+  root.style.colorScheme = probe[0] * .3 + probe[1] * .59 + probe[2] * .11 > 128 ? 'light' : 'dark';
+  $('theme').value = name;
+}
+applyTheme(document.documentElement.dataset.theme || 'red');
+$('theme').onchange = (e) => { localStorage.setItem('theme', e.target.value); applyTheme(e.target.value); };
+
 // ───────── привязка ─────────
-$('btn-pick').onclick = pickModel;
+$('btn-pick').onclick = () => pickModel();
 $('model-ref').addEventListener('keydown', (e) => { if (e.key === 'Enter') pickModel(); });
 // Контекст меняет и KV-кэш, и требование к VRAM, и список подходящих серверов. Без этого
 // обработчика поле было декоративным: введённое значение не применялось ничем, а pickModel
 // при следующем нажатии «Выбрать» ещё и затирал его обратно.
-$('model-ctx').onchange = () => { if (state.model) pickModel(); };
-$('btn-search').onclick = searchModels;
-// Справочник по форматам лежит в карточке выше, свёрнутым. Ссылка из подсказки под фильтром
-// раскрывает его и подводит к нему — иначе про него просто не узнают.
-$('to-formats').onclick = (e) => {
-  e.preventDefault();
-  const d = $('explain-formats');
-  d.open = true;
-  d.scrollIntoView({ behavior: 'smooth', block: 'center' });
-};
-$('q').addEventListener('keydown', (e) => { if (e.key === 'Enter') searchModels(); });
+$('model-ctx').onchange = () => { if (state.model) pickModel({ ctx: $('model-ctx').value }); };
+$('btn-search').onclick = searchHf;
+$('period-note').onclick = (e) => { if (e.target.tagName !== 'A') $('period-note').classList.toggle('open'); };
+$('q').addEventListener('keydown', (e) => { if (e.key === 'Enter') searchHf(); });
 $('fmt').onchange = searchModels;
 function setPeriod(p) {
   state.period = p;
@@ -1853,6 +2236,7 @@ function setPeriod(p) {
 document.querySelectorAll('#periods button').forEach((b) => {
   b.onclick = () => {
     state.periodPicked = true;      // человек выбрал список сам — режим его больше не переключает
+    if (TOP_KINDS[b.dataset.period]) $('q').value = '';   // подборка запрос не учитывает
     setPeriod(b.dataset.period);
   };
 });
@@ -1871,22 +2255,28 @@ $('btn-opencode').onclick = async () => {
 };
 $('btn-claude-cli').onclick = (e) => claudeTo('cli', 'clore', $('clore-claude'), e.target);
 $('btn-claude-desktop').onclick = (e) => claudeTo('desktop', 'clore', $('clore-claude'), e.target);
-$('btn-offers').onclick = loadOffers;
+$('btn-offers').onclick = () => loadOffers();
 $('f-cpu-moe').onchange = () => { applyNeed(); loadOffers(); };
 $('f-full-ctx').checked = localStorage.getItem('fullCtx') === '1';
 $('f-full-ctx').onchange = () => {
   localStorage.setItem('fullCtx', $('f-full-ctx').checked ? '1' : '');
-  if (state.model) loadOffers();
+  if (state.model) { renderModelCard(state.model); loadOffers(); }
 };
 $('f-sort').value = localStorage.getItem('offersSort') === 'price' ? 'price' : 'value';
 $('f-sort').onchange = () => { localStorage.setItem('offersSort', $('f-sort').value); if (state.offersData) loadOffers(); };
-// Фильтр применяется к уже загруженному списку — поэтому мгновенно и без запроса к Clore
+// Фильтр применяется к уже загруженному списку — поэтому мгновенно и без запроса к площадке
 $('f-gpu').oninput = () => { if (state.offersData) renderOffers(); };
 $('f-gpu').onkeydown = (e) => { if (e.key === 'Enter') loadOffers(); };
-$('order-type').onchange = refreshOffersView;
-// фильтры: сам список не перезапрашиваем (это запрос к Clore), но помечаем его устаревшим
-['f-vram', 'f-disk', 'f-net', 'f-ram', 'f-price'].forEach((id) => { $(id).addEventListener('change', refreshOffersView); });
-if ($('f-old-gpu')) $('f-old-gpu').addEventListener('change', refreshOffersView);
+['order-type', 'f-vram', 'f-disk', 'f-net', 'f-ram', 'f-price', 'f-old-gpu'].forEach((id) => { $(id).addEventListener('change', scheduleOffers); });
+$('status-pill').onclick = () => {
+  if (state.env && !providerReady()) return openSetting(state.providers.find((p) => p.id === state.provider)?.key || 'CLORE_API_KEY');
+  if (state.where !== 'clore') setWhere('clore');
+  goStep('deploy');
+  $('card-current').scrollIntoView({ behavior: 'smooth', block: 'center' });
+};
+$('btn-log-copy').onclick = () => copyText($('job-log').dataset.raw || $('job-log').textContent);
+$('page-settings').addEventListener('input', updateSaveBar);
+$('page-settings').addEventListener('change', updateSaveBar);
 $('btn-deploy').onclick = () => startDeploy(false);
 $('btn-dry').onclick = () => startDeploy(true);
 $('btn-cancel').onclick = (e) => cancelOrder(null, e.target);
@@ -1910,12 +2300,14 @@ $('btn-orders').onclick = loadOrders;
 $('btn-wallets').onclick = loadWallets;
 $('btn-history').onclick = loadHistory;
 $('btn-save').onclick = saveSettings;
-$('btn-refresh').onclick = () => loadState().then(() => toast('обновлено'));
+$('btn-refresh').onclick = () => {
+  busy($('btn-refresh'), true);
+  loadState().then(() => toast('обновлено')).catch((e) => toast(e.message, true)).finally(() => busy($('btn-refresh'), false));
+};
 $('btn-genkey').onclick = () => {
-  const b = new Uint8Array(24);
-  crypto.getRandomValues(b);
-  $('s-API_KEY').value = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  $('s-API_KEY').value = newApiKey();
   $('s-API_KEY').type = 'text';
+  updateSaveBar();
   toast('ключ сгенерирован — не забудьте «Сохранить»');
 };
 $('btn-bench').onclick = async () => {
@@ -1930,7 +2322,10 @@ $('btn-bench').onclick = async () => {
 document.querySelectorAll('#where button').forEach((b) => {
   b.onclick = () => { if (b.dataset.where === 'clore') setProvider('clore'); setWhere(b.dataset.where); };
 });
-$('btn-pc-refresh').onclick = () => pcChanged().then(() => toast('железо опрошено заново'));
+$('btn-pc-refresh').onclick = () => {
+  busy($('btn-pc-refresh'), true, 'определяю…');
+  pcChanged().then(() => toast('железо опрошено заново')).finally(() => busy($('btn-pc-refresh'), false));
+};
 $('btn-pc-scan').onclick = scanPc;
 $('local-iso').onchange = () => { localStorage.setItem('iso', $('local-iso').value); loadLocal(); };
 if (localStorage.getItem('iso')) $('local-iso').value = localStorage.getItem('iso');
@@ -1979,22 +2374,41 @@ function fillPreset(p) {
   $('p-order').value = p.order_type === 'spot' ? 'spot' : 'on-demand';
   $('p-cpu-moe').checked = Boolean(p.cpu_moe);
   state.presetExtra = Object.fromEntries(PRESET_EXTRA.filter((k) => p[k] !== undefined && p[k] !== '').map((k) => [k, p[k]]));
-  renderPresetNote(p.model ? 'сохранён' : 'не задан — deploy.bat возьмёт модель из .env (последнюю развёрнутую)');
+  $('btn-p-deploy').classList.toggle('hidden', !p.model);
+  $('btn-p-clear').classList.toggle('hidden', !p.model);
+  state.presetSaved = Boolean(p.model);
+  presetForm(!$('p-form').classList.contains('hidden'));
+  renderPresetNote(p.model ? '' : 'не задан — запомните модель и фильтры, чтобы ставить их одной кнопкой');
+}
+
+// Форма пресета свёрнута, пока её не попросят открыть
+function presetForm(open) {
+  $('p-form').classList.toggle('hidden', !open);
+  const b = $('btn-p-edit');
+  b.setAttribute('aria-expanded', String(open));
+  b.textContent = open ? 'Свернуть' : state.presetSaved ? 'Изменить' : 'Задать пресет';
 }
 
 function renderPresetNote(head) {
   const x = state.presetExtra || {};
   const prov = (state.providers || []).find((p) => p.id === x.provider);
   const parts = [];
+  if (head) parts.push(esc(head));
+  if ($('p-model').value) parts.push(`<b>${esc($('p-model').value)}</b>`);
+  if ($('p-ctx').value) parts.push(`контекст ${fmtCtx(Number($('p-ctx').value))}`);
+  if ($('p-price').value) parts.push(`до $${esc($('p-price').value)}/ч`);
+  if ($('p-model').value) parts.push(esc($('p-order').value));
+  if ($('p-cpu-moe').checked) parts.push('эксперты в RAM');
   if (prov) parts.push(`площадка ${esc(prov.title)}`);
   if (x.gpu_filter) parts.push(`поиск «${esc(x.gpu_filter)}»`);
-  if (x.min_net !== undefined) parts.push(`сеть ≥ ${esc(x.min_net)} Mbps`);
-  if (x.min_ram) parts.push(`RAM ≥ ${esc(x.min_ram)} GB`);
+  if (x.min_net !== undefined) parts.push(`сеть ≥ ${esc(x.min_net)} Мбит/с`);
+  if (x.min_ram) parts.push(`RAM ≥ ${esc(x.min_ram)} ГБ`);
   if (x.old_gpu) parts.push('старые GPU разрешены');
   if (x.full_ctx) parts.push('только полный контекст');
   if (x.sort) parts.push(x.sort === 'price' ? 'сначала дешёвые' : 'по цене/скорости');
   if (x.image) parts.push(`образ ${esc(x.image)}`);
-  $('p-note').innerHTML = `Пресет: ${esc(head)}${parts.length ? ' · ' + parts.join(' · ') : ''}`;
+  $('p-note').className = 'muted seg';
+  $('p-note').innerHTML = parts.map((t) => `<span>${t}</span>`).join('');
 }
 
 function presetFromForm() {
@@ -2023,6 +2437,7 @@ async function savePreset(quiet) {
   if (!quiet) toast('пресет сохранён — deploy.bat теперь ставит его');
 }
 
+$('btn-p-edit').onclick = () => presetForm($('p-form').classList.contains('hidden'));
 $('btn-p-take').onclick = () => {
   if (!state.model) return toast('сначала выберите модель на вкладке «Модель»', true);
   const price = priceValue();
@@ -2077,5 +2492,21 @@ async function deployPreset(dryRun) {
 $('btn-p-deploy').onclick = () => deployPreset(false);
 $('btn-p-dry').onclick = () => deployPreset(true);
 
-loadState().then(() => { state.booted = true; loadPreset(); return searchModels(); }).catch((e) => toast(e.message, true));
+// Состояние, список моделей и прошлый выбор грузим одновременно: раньше список ждал ответа
+// арендованного сервера и при молчащем API появлялся на 4 секунды позже
+state.booted = true;
+{
+  const tab = tabEl(sessionStorage.getItem('tab') || 'model');
+  if (tab && getComputedStyle(tab).display !== 'none' && !tab.classList.contains('active')) tab.click();
+  let last = null;
+  try { last = JSON.parse(localStorage.getItem('lastPick')); } catch (e) { /* испорченная запись */ }
+  if (last?.ref) { $('model-ref').value = last.ref; pickModel({ gguf: last.gguf, ctx: last.ctx, quiet: true }); }
+}
+loadState().then(loadPreset).then(() => { if (activeTab() === 'server') autoOffers(); }).catch((e) => toast(e.message, true));
+searchModels();
 pollJob();
+// Сервер могут отменить сторож простоя или сама площадка, а страница открыта часами: без
+// обновления шапка так и показывала бы «модель онлайн»
+setInterval(() => {
+  if (!document.hidden && !state.jobRunning && Date.now() - (state.stateAt || 0) > 55000) loadState().catch(() => {});
+}, 15000);

@@ -17,6 +17,7 @@ blacklist.json.tmp
 # журнал аренд и сторож простоя — у каждого свои
 history.jsonl
 history.jsonl.tmp
+history.jsonl.lock
 .env.idlewatch.lock
 .env.idlewatch.lock.tmp
 .env.idle.json

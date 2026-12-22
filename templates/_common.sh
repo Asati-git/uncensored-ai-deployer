@@ -58,7 +58,11 @@ ensure_sshd() {
       || echo "${SSH_KEY}" >> /root/.ssh/authorized_keys
     chmod 600 /root/.ssh/authorized_keys
   fi
+  # без трассировки: иначе set -x пишет пароль в deploy.log, а его хвост попадает в лог на ПК
+  case $- in *x*) _xt=1 ;; *) _xt= ;; esac
+  { set +x; } 2>/dev/null
   [ -n "${SSH_PASSWORD}" ] && echo "root:${SSH_PASSWORD}" | chpasswd 2>/dev/null
+  [ -n "$_xt" ] && set -x
   sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config 2>/dev/null
   sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config 2>/dev/null
   ssh-keygen -A >/dev/null 2>&1
@@ -114,18 +118,29 @@ hf_download() {
     [ "${PIPESTATUS[0]}" -eq 0 ] && return 0
     # Нет доступа к закрытой модели — повтор не поможет: сразу провал, чтобы деплой
     # отменил сервер, а не платил за 40 попыток
-    if grep -qiE 'access denied|requires approval|gated repo|401 client error|403 client error|restricted' /root/.hf_last; then
+    # «is restricted», а не «restricted»: в адресе из ошибки бывает имя модели «…-Unrestricted»
+    if grep -qiE 'access denied|requires approval|gated repo|401 client error|403 client error|is restricted' /root/.hf_last; then
       echo "ОШИБКА: нет доступа к ${MODEL_REPO} на Hugging Face — откройте https://huggingface.co/${MODEL_REPO} и примите условия тем же аккаунтом, что и HF_TOKEN"         | tee -a /root/deploy.log > /root/.fail
       stage failed
       exit 1
     fi
     # Нет такого репозитория, файла или ревизии — 40 повторов по 15 с ничего не изменят
     # Голый «404 client error» сюда не входит: его отдаёт и разовый сбой CDN или Xet
-    if grep -qiE 'repository not found|entry not found|revision not found|RepositoryNotFoundError|EntryNotFoundError|RevisionNotFoundError' /root/.hf_last; then
+    # LocalEntryNotFoundError — это «нет связи и нет копии на диске», а не «файла нет на HF».
+    # И один ответ «не найдено» бывает сбоем: верим третьему подряд
+    if grep -viE 'LocalEntryNotFound' /root/.hf_last | grep -qiE 'repository not found|entry not found|revision not found|RepositoryNotFoundError|EntryNotFoundError|RevisionNotFoundError'; then
+      MISS=$(( ${MISS:-0} + 1 ))
+      if [ "${MISS}" -lt 3 ]; then
+        echo "[setup] Hugging Face ответил «не найдено» ($MISS из 3): $(grep -iE 'not found' /root/.hf_last | tail -n 1 | cut -c1-200)"
+        sleep 10
+        continue
+      fi
       echo "ОШИБКА: на Hugging Face нет ${MODEL_REPO} или выбранного файла ($(grep -oiE 'repository not found|entry not found|revision not found' /root/.hf_last | head -1))" \
         | tee -a /root/deploy.log > /root/.fail
       stage failed
       exit 1
+    else
+      MISS=0
     fi
     # Кончился диск — повторы тоже не помогут: hf каждый раз докачивает кусок, упирается
     # в место и начинает сначала. Так 2.5 часа крутился сервер, пока маска тянула лишнюю

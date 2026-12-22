@@ -316,7 +316,10 @@ launch_engine
         # последние строки тут — общее «failed to create context», суть выше
         why="не хватило видеопамяти: $(grep -a -E 'out of memory|failed to allocate' /root/engine.log | head -n 1 | cut -c1-200)"
       else
-        why=$(grep -a -E ' E |error' /root/engine.log | tail -n 3 | tr '\n' ' ' | cut -c1-260)
+        # сначала сама причина («unknown pre-tokenizer», «unknown model architecture»): последние
+        # строки — уже общее «failed to load model», по ним не понять, что случилось
+        why=$(grep -a -E 'error loading model|unknown (model architecture|pre-tokenizer)' /root/engine.log | head -n 1 | sed 's/^.*error loading model: //' | cut -c1-240)
+        [ -n "${why}" ] || why=$(grep -a -E ' E |error' /root/engine.log | tail -n 3 | tr '\n' ' ' | cut -c1-260)
       fi
       echo "ОШИБКА: движок не запустился: ${why}" | tee -a /root/deploy.log > /root/.fail
       stage failed
@@ -328,6 +331,10 @@ launch_engine
 # кэше. Иначе первые минуты они подтягиваются с диска, и скорость вдвое ниже рабочей.
 if [ -n "${N_CPU_MOE}" ] && [ "${N_CPU_MOE}" -gt 0 ] 2>/dev/null; then
   echo "[setup] прогреваю страничный кэш весами (${GGUF})"
-  ( cat "${GGUF}" > /dev/null 2>&1 & )
+  # модель из нескольких файлов: llama.cpp получает первый, а прогреть надо все
+  case "${GGUF}" in
+    *-00001-of-*.gguf) ( cat "${GGUF%-00001-of-*}"-*-of-*.gguf > /dev/null 2>&1 & ) ;;
+    *) ( cat "${GGUF}" > /dev/null 2>&1 & ) ;;
+  esac
 fi
 echo "ONSTART DONE $(date)"

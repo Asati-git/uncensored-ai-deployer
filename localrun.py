@@ -113,7 +113,7 @@ def save_state(env, st):
 def _json(url, headers=None, timeout=30):
     req = urllib.request.Request(url, headers={**UA, **(headers or {})})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with hfmodels.hf_open(req, timeout=timeout) as r:
             return json.loads(r.read().decode())
     except urllib.error.HTTPError as e:
         raise LocalError(f"{url}: HTTP {e.code}")
@@ -131,16 +131,36 @@ def download(url, dest, sha256=None, size=None, headers=None, logf=print, stop=N
     и докачка начиналась только после ручного повтора; теперь продолжаем сами.
     """
     name = label or os.path.basename(dest)
-    for attempt in range(6):
+    part = _part_path(dest, sha256)
+    size_of = lambda: os.path.getsize(part) if os.path.exists(part) else 0  # noqa: E731
+    attempt = 0
+    while True:
+        before = size_of()
         try:
             return _download_once(url, dest, sha256, size, headers, logf, stop, label)
+        except PermissionError as e:
+            raise LocalError(f"{name}: файл занят или нет прав на запись ({e}). Если эта модель "
+                             f"запущена — остановите её")
         except (OSError, http.client.HTTPException) as e:
-            if attempt == 5:
+            # попытки считаем подряд без движения: файлу на 100 ГиБ шести на всё не хватит
+            attempt = 0 if size_of() > before + (64 << 20) else attempt + 1
+            if attempt >= 6:
                 raise LocalError(f"{name}: связь обрывается ({e.__class__.__name__}: {e}). "
                                  f"Запустите ещё раз — скачанное сохранено, докачка продолжится")
             logf(f"  {name}: обрыв связи ({e.__class__.__name__}) — продолжаю с места обрыва, "
-                 f"попытка {attempt + 2} из 6")
-            time.sleep(5)
+                 f"попытка {attempt + 1} из 6")
+            for _ in range(5 * max(attempt, 1)):
+                if stop and stop():
+                    raise Stopped("скачивание остановлено")
+                time.sleep(1)
+
+
+def _part_path(dest, sha256=None):
+    """
+    Имя недокачанного файла — с началом хеша: в папках одного репозитория бывают одноимённые
+    файлы разных сборок, и докачка продолжала один другим — в конце «SHA-256 не совпал».
+    """
+    return f"{dest}.{sha256[:12].lower()}.part" if sha256 else dest + ".part"
 
 
 def _download_once(url, dest, sha256=None, size=None, headers=None, logf=print, stop=None, label=None):
@@ -148,7 +168,9 @@ def _download_once(url, dest, sha256=None, size=None, headers=None, logf=print, 
     Скачивает с докачкой и сверяет SHA-256. Файл появляется под своим именем только
     после сверки: недокачанный или подменённый никогда не окажется на месте настоящего.
     """
-    part = dest + ".part"
+    part = _part_path(dest, sha256)
+    if part != dest + ".part" and os.path.exists(dest + ".part") and not os.path.exists(part):
+        os.replace(dest + ".part", part)       # начато прежней версией программы
     have = os.path.getsize(part) if os.path.exists(part) else 0
     h = hashlib.sha256()
     if have:
@@ -166,14 +188,14 @@ def _download_once(url, dest, sha256=None, size=None, headers=None, logf=print, 
     req = urllib.request.Request(url, headers=hdr)
     name = label or os.path.basename(dest)
     try:
-        resp = urllib.request.urlopen(req, timeout=60)
+        resp = hfmodels.hf_open(req, timeout=60)
     except urllib.error.HTTPError as e:
         if e.code == 416 and size and have == size:
             resp = None          # уже докачан целиком, осталось сверить
+        elif e.code in (408, 429) or e.code >= 500:
+            raise ConnectionError(f"HTTP {e.code}")      # временное — download() повторит
         else:
             raise LocalError(f"{name}: HTTP {e.code}")
-    except (urllib.error.URLError, TimeoutError) as e:
-        raise LocalError(f"{name}: сеть недоступна ({e})")
 
     if resp is not None:
         if have and resp.status != 206:
@@ -201,7 +223,7 @@ def _download_once(url, dest, sha256=None, size=None, headers=None, logf=print, 
                          f"{' из ' + _fmt_gib(total) if total else ''} · {speed:.0f} МБ/с")
                     last = time.time()
     if size and os.path.getsize(part) != size:
-        raise LocalError(f"{name}: размер {os.path.getsize(part)} вместо {size} — скачано не целиком")
+        raise ConnectionError(f"соединение закрыто на {os.path.getsize(part)} из {size} байт")
     digest = h.hexdigest()
     if sha256 and digest != sha256.lower():
         os.remove(part)
@@ -303,6 +325,8 @@ def pick_assets(release, backend):
                     continue
                 if cap >= (12, 0) and ver[:2] < (12, 8):
                     continue
+                if (0, 0) < cap < (7, 5) and ver[0] >= 13:
+                    continue          # CUDA 13 не поддерживает Pascal и Volta
                 found.append((ver, name))
         if found:
             ver, name = max(found)
@@ -535,7 +559,9 @@ def gguf_check(path):
             raise GGUFError("смещение тензора указывает за пределы данных")
 
     arch = meta.get("general.architecture")
-    if n_tensors and not arch:
+    # у второго и следующих шардов в заголовке только split.* — архитектура лежит в первом
+    tail = int.from_bytes(meta.get("split.no") or b"", "little") > 0
+    if n_tensors and not arch and not tail:
         raise GGUFError("нет general.architecture — llama.cpp не поймёт, что это за модель")
 
     return {"version": version, "tensors": n_tensors, "kv": n_kv,
@@ -578,6 +604,16 @@ def model_files(repo, gguf_path, token=None):
     return sha, files
 
 
+def _sha256(path, stop=None):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 << 20), b""):
+            if stop and stop():
+                raise Stopped("проверка остановлена")
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _model_dir(env, repo):
     return _sub(env, "models", repo.replace("/", "__"))
 
@@ -590,12 +626,12 @@ def download_model(env, repo, gguf_path, token=None, logf=print, stop=None):
     need = 0
     for x in files:
         dest = os.path.join(mdir, os.path.basename(x["path"]))
-        if os.path.exists(dest):
+        if os.path.exists(dest) and os.path.getsize(dest) == x["size"]:
             continue
         # недокачанная часть уже лежит на диске: раньше её размер требовался повторно,
         # и докачка последних гигабайт упиралась в «нет места»
-        part = os.path.getsize(dest + ".part") if os.path.exists(dest + ".part") else 0
-        need += max(0, x["size"] - part)
+        parts = [p for p in (_part_path(dest, x["sha256"]), dest + ".part") if os.path.exists(p)]
+        need += max(0, x["size"] - (os.path.getsize(parts[0]) if parts else 0))
     free = shutil.disk_usage(mdir).free
     if need and free < need + 2 * 1024 ** 3:
         raise LocalError(f"на диске {_fmt_gib(free)} свободно, а нужно {_fmt_gib(need)} — "
@@ -611,6 +647,13 @@ def download_model(env, repo, gguf_path, token=None, logf=print, stop=None):
                 prev = f.read().strip()
             if prev == x["sha256"] and os.path.getsize(dest) == x["size"]:
                 logf(f"  {name}: уже скачан и проверен")
+                out.append(dest)
+                continue
+        if os.path.exists(dest) and os.path.getsize(dest) == x["size"]:
+            # файл на месте, а отметки нет: установку прервали между скачиванием и проверкой.
+            # Сверить хеш на месте в разы быстрее, чем качать десятки гигабайт заново
+            logf(f"  {name}: уже скачан, сверяю SHA-256…")
+            if _sha256(dest, stop) == x["sha256"].lower():
                 out.append(dest)
                 continue
         url = f"{HF}/{repo}/resolve/{sha}/{urllib.parse.quote(x['path'])}"
@@ -637,11 +680,14 @@ def list_models(env=None):
         full = os.path.join(root, d)
         if not os.path.isdir(full):
             continue
+        size_of = lambda names: sum(os.path.getsize(os.path.join(full, f)) for f in names)  # noqa: E731
         files = [f for f in os.listdir(full) if f.endswith(".gguf")]
-        size = sum(os.path.getsize(os.path.join(full, f)) for f in files)
-        if files:
+        # недокачанное тоже показываем: место оно занимает, а удалить его было нечем
+        parts = [f for f in os.listdir(full) if f.endswith(".part")]
+        if files or parts:
             out.append({"repo": d.replace("__", "/", 1), "files": sorted(files),
-                        "gib": round(size / 1024 ** 3, 1)})
+                        "gib": round(size_of(files + parts) / 1024 ** 3, 1),
+                        "partial_gib": round(size_of(parts) / 1024 ** 3, 1)})
     return out
 
 
@@ -1041,7 +1087,12 @@ def _foreign_pid(st):
     номера процессов раздаются заново: без проверки статус показывал «загружается» для
     чужого процесса, а «Остановить» на Linux/macOS посылал ему сигнал завершения.
     """
-    name = os.path.basename(_pid_exe(st.get("pid")) or "").lower()
+    path = _pid_exe(st.get("pid")) or ""
+    if os.path.isabs(path) and os.path.isabs(st.get("exe") or ""):
+        # полный путь: чужой llama-server (LM Studio, своя сборка) под тем же номером — не наш
+        norm = lambda p: os.path.normcase(os.path.realpath(p))  # noqa: E731
+        return norm(path) != norm(st["exe"])
+    name = os.path.basename(path).lower()
     want = os.path.basename(st.get("exe") or "llama-server").lower()
     return bool(name) and name != want and not name.startswith("llama-server")
 

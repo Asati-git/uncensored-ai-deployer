@@ -16,8 +16,8 @@ import time
 
 import history
 from clore import CloreError, order_access
-from deploy import (cancel_order_safe, cancel_pending, client, load_env, log, save_env_keys, tg,
-                    wallet_balances)
+from deploy import (PROVIDERS, cancel_order_safe, cancel_pending, client, load_env, log,
+                    provider_key, provider_of, save_env_keys, tg, wallet_balances)
 
 # Отмену повторяем долго и настойчиво: неотменённый заказ тикает до конца срока
 # аренды, а это у Clore до 48 часов.
@@ -32,8 +32,14 @@ def main():
     args = ap.parse_args()
 
     env = load_env()
-    if not env.get("CLORE_API_KEY"):
-        log("в .env нет CLORE_API_KEY")
+    # Заказ, названный номером, мог быть взят на другой подключённой площадке — это помнит
+    # журнал аренд. Без этого он «не находился», хотя продолжал оплачиваться
+    prov = provider_of(env)
+    if args.order:
+        known = (history.orders().get(str(args.order)) or {}).get("provider")
+        prov = known if known in PROVIDERS else prov
+    if not provider_key(env, prov):
+        log(f"в .env нет {PROVIDERS[prov]['key']}")
         return 1
     # Параллельная установка держит номера всех своих заказов в RACE_ORDERS. Если деплой
     # упал посреди гонки, их там может быть десяток, и все оплачиваются — отменяем каждый
@@ -65,7 +71,7 @@ def main():
     blank = ({"ORDER": "", "SERVER": "", "API_URL": "", "SSH": ""}
              if str(oid) == str(env.get("ORDER") or "") else {})
 
-    clore = client(env)
+    clore = client(env, provider=prov)
     # Отмена — денежный путь: если она не прошла, сервер тикает до конца срока аренды
     # (у Clore это до 48 часов). Разовый сбой сети не должен останавливать попытки.
     order, spend, last = None, None, None
@@ -73,8 +79,14 @@ def main():
         try:
             order = clore.order(oid)
             if not order:
-                log(f"заказ {oid} не найден среди активных (уже отменён?)")
                 save_env_keys(blank)
+                if str(oid) in history.orders():
+                    history.record("end", order=oid, how="gone")   # стоимость больше не растёт
+                if last:
+                    # ответ на отмену потерялся по дороге, но заказа больше нет — она прошла
+                    log(f"заказ {oid} отменён")
+                    return 1 if failed else 0
+                log(f"заказ {oid} не найден среди активных (уже отменён?)")
                 return 1
             spend = order.get("spend")
             clore.cancel_order(oid, args.issue)

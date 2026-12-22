@@ -1,7 +1,8 @@
 #!/bin/bash
 # usage: bash status.sh  -> состояние заказа Clore: сервер, адрес, порты, живость API
 cd "$(dirname "$0")"; export PYTHONUTF8=1
-python - <<'PY'
+PY=$(command -v python3 || command -v python) || { echo "Нужен Python 3.9 или новее"; exit 1; }
+"$PY" - <<'PY'
 import json
 from clore import PRICE_PERIOD_HOURS, Clore, order_access, server_brief
 from deploy import API_PORT, api_alive, load_env

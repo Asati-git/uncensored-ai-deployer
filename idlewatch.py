@@ -38,10 +38,12 @@ sys.path.insert(0, HERE)
 
 import deploy  # noqa: E402
 import history  # noqa: E402
+from clore import order_access  # noqa: E402
 
 IDLE_DEFAULT_MIN = 60
 WARN_BEFORE_MIN = 10
 NEVER_READY_H = 3
+GONE_CHECKS = 3              # столько сверок подряд без заказа — значит, его правда нет
 TICK = 60                    # как часто читать метрики, с
 ORDERS_EVERY = 5 * 60        # как часто сверяться со списком заказов площадки, с
 LOCK_STALE = 3 * 60          # замок без пульса дольше этого — его хозяин умер
@@ -75,7 +77,7 @@ def idle_limit_min(env):
         return IDLE_DEFAULT_MIN
     try:
         return max(0, int(float(raw.replace(",", "."))))
-    except ValueError:
+    except (ValueError, OverflowError):      # «inf» — тоже не число минут
         return IDLE_DEFAULT_MIN
 
 
@@ -95,7 +97,9 @@ def _pid_alive(pid):
             out = subprocess.run(["tasklist", "/FI", f"PID eq {int(pid)}", "/NH"],
                                  capture_output=True, text=True, timeout=10, encoding="oem",
                                  errors="replace", creationflags=0x08000000).stdout
-            return str(int(pid)) in out
+            # Windows быстро выдаёт номера повторно: чужая программа с pid старого сторожа
+            # не должна считаться сторожем, иначе новый не запустится
+            return str(int(pid)) in out and "python" in out.lower()
         except (OSError, subprocess.SubprocessError, ValueError, LookupError):
             return True        # не узнать — считаем живым: лучше не сторожить вдвоём
     try:
@@ -296,7 +300,7 @@ def _cancel(env, oid, w, how, why, logf, s=None):
 def tick(env=None, logf=None, now=None, state=None, active_ids=None, active_ts=None):
     """
     Одна проверка всех наших заказов. Возвращает число заказов под наблюдением.
-    active_ids: {provider: set(id)} — список заказов площадки, прочитанный в эту проверку
+    active_ids: {provider: {id: адрес API}} — список заказов площадки, прочитанный в эту проверку
     (None — не сверялись); active_ts — когда он прочитан.
 
     Правила 2 и 3 (не поднялся, умер) срабатывают только на проверке, где площадка ответила
@@ -305,7 +309,7 @@ def tick(env=None, logf=None, now=None, state=None, active_ids=None, active_ts=N
     не смотрел, сервер мог и отвечать.
     """
     env = env or deploy.load_env()
-    now = now or time.time()
+    now, t0 = now or time.time(), time.time()
     st = state if state is not None else _load_state()
     limit = idle_limit_min(env)
     key = env.get("API_KEY") or ""
@@ -324,17 +328,29 @@ def tick(env=None, logf=None, now=None, state=None, active_ids=None, active_ts=N
             # заказа уже нет на площадке (отменили на сайте, истёк срок) — закрываем в
             # журнале временем, когда видели его живым, иначе его «стоимость» росла бы вечно.
             # Заказ моложе самого списка в нём ещё мог не появиться — его не трогаем
-            history.record("end", order=oid, how="gone", at=s.get("seen") or now)
-            st.pop(oid, None)
-            continue
+            # Один пустой ответ площадки — ещё не «заказа нет»: закрытие в журнале необратимо, и
+            # сторож навсегда бросал заказ, который продолжал оплачиваться
+            s["missing"] = s.get("missing", 0) + 1
+            if s["missing"] >= GONE_CHECKS:
+                history.record("end", order=oid, how="gone", at=s.get("seen") or now)
+                st.pop(oid, None)
+                continue
         if confirmed:
             s["seen"] = now
+            s.pop("missing", None)
         info = {"gpu": w.get("gpu"), "repo": w.get("repo")}
         if not limit:
             # сторож выключен: только смотрим, ничего не отменяем
             info["watch"] = "off"
             view[oid] = info
             continue
+        if confirmed and not w["ready"] and not deploy_alive() and gap <= 3 * TICK:
+            # Окно деплоя закрыли посреди установки, а сервер доустановился сам. Без этой
+            # проверки он через 3 часа отменялся как «не поднявшийся» — прямо во время работы
+            url = prov_active.get(int(oid)) if isinstance(prov_active, dict) else None
+            if url and deploy.api_alive(url, key):
+                history.record("ready", order=oid, api_url=url)
+                w = {**w, "ready": True, "api_url": url}
         m = metrics(w.get("api_url"), key) if w.get("api_url") else None
         if m and not m.get("dead"):
             s.pop("dead_since", None)
@@ -379,15 +395,19 @@ def tick(env=None, logf=None, now=None, state=None, active_ids=None, active_ts=N
             info["watch"] = "no-metrics" if w.get("api_url") else "starting"
             age_h = (now - (w.get("t_rent") or now)) / 3600
             if not w.get("api_url") and not w.get("ready") and age_h >= NEVER_READY_H \
-                    and confirmed and not deploy_alive():
+                    and confirmed and gap <= 3 * TICK and not deploy_alive():
                 if _cancel(env, oid, w, "never-ready", f"за {NEVER_READY_H} ч так и не поднялся",
                            logf, s):
                     st.pop(oid, None)
                     continue
         view[oid] = info
+        # для status(): когда сторожит фоновый процесс, UI узнаёт всё из этого файла
+        s["watch"], s["dead_min"] = info.get("watch"), info.get("dead_min")
     for oid in list(st):
         if oid not in ws:
             st.pop(oid, None)
+        else:
+            st[oid]["last_tick"] = now + max(0.0, time.time() - t0)   # долгая отмена — не перерыв
     if state is None:
         _save_state(st)
     with _STATUS_LOCK:
@@ -395,6 +415,12 @@ def tick(env=None, logf=None, now=None, state=None, active_ids=None, active_ts=N
         STATUS["enabled"] = bool(limit)
         STATUS["limit_min"] = limit
     return len(ws)
+
+
+def _order_url(o):
+    acc = order_access(o)
+    port = acc["ports"].get(deploy.API_PORT)
+    return f"http://{acc['host']}:{port}/v1" if acc["host"] and port else None
 
 
 def _active_ids(env, ws):
@@ -405,7 +431,8 @@ def _active_ids(env, ws):
             if not _provider_ok(env, prov):
                 continue
             cli = deploy.client(env, provider=prov)
-            out[prov] = {int(o.get("id", -1)) for o in cli.my_orders() if not o.get("expired")}
+            out[prov] = {int(o.get("id", -1)): _order_url(o)
+                         for o in cli.my_orders() if not o.get("expired")}
         except (Exception, SystemExit):  # noqa — площадка не ответила: в этот раз не сверяемся
             pass
     return out
@@ -535,10 +562,15 @@ def status():
         env = deploy.load_env()
         limit = idle_limit_min(env)
         now = time.time()
-        d["orders"] = {oid: {"idle_min": round((now - s["active_at"]) / 60),
-                             "stop_in_min": max(0, round(limit - (now - s["active_at"]) / 60))
-                             if limit else None, "watch": "metrics"}
-                       for oid, s in st.items() if s.get("active_at")}
+        d["orders"] = {}
+        for oid, s in st.items():
+            watch = s.get("watch") or ("metrics" if s.get("active_at") else None)
+            if watch == "metrics" and s.get("active_at"):
+                idle = (now - s["active_at"]) / 60
+                d["orders"][oid] = {"watch": watch, "idle_min": round(idle),
+                                    "stop_in_min": max(0, round(limit - idle)) if limit else None}
+            elif watch:
+                d["orders"][oid] = {"watch": watch, "dead_min": s.get("dead_min")}
         d["limit_min"] = limit
         d["enabled"] = bool(limit)
     return d

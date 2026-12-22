@@ -57,6 +57,7 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 def _run(cmd, timeout=6):
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                             encoding="utf-8", errors="replace",   # вывод бывает и в cp866
                              creationflags=_NO_WINDOW if _WIN else 0)
         return out.stdout if out.returncode == 0 else ""
     except (OSError, subprocess.SubprocessError):
@@ -348,9 +349,13 @@ MODE_TEXT = {
 }
 
 
-def _try_modes(w, kv, vocab, moe_off, layers, p):
+def _try_modes(w, kv, vocab, moe_off, layers, p, host=0.0):
     """Лучший режим, в котором квант w с KV-кэшем kv помещается в этот ПК, или None."""
     V, R, card = p["vram_usable_gib"], p["ram_usable_gib"], p["card_gib"]
+    # host — таблица (n-gram у Flash-Next), которую llama.cpp держит в RAM и читает по строкам:
+    # на карте её не бывает. С ней в счёте вместо «эксперты в RAM, 262k» выбиралась медленная
+    # половинчатая выгрузка на 32k
+    full, w = w, w - host
     need = hfmodels.vram_estimate(w, kv, vocab) * LOCAL_HEADROOM
 
     if V and need <= V:
@@ -360,7 +365,7 @@ def _try_modes(w, kv, vocab, moe_off, layers, p):
         # card — объём одной карты за вычетом занятого: на ней же живут внимание и KV
         n = hfmodels.cpu_moe_layers(moe_off, need, V, min(card, V) if card else None)
         gpu = max(need - n * moe_off["per_layer_gib"], moe_off["vram_gib"] * LOCAL_HEADROOM)
-        ram = n * moe_off["per_layer_gib"] * LOCAL_HEADROOM + RAM_RUNTIME_GIB
+        ram = n * moe_off["per_layer_gib"] * LOCAL_HEADROOM + RAM_RUNTIME_GIB + host * 0.5
         if gpu <= V and ram <= R:
             return {"mode": "moe", "vram_gib": round(gpu, 1), "ram_gib": round(ram, 1),
                     "n_cpu_moe": n, "moe_layers": moe_off["max_layers"]}
@@ -368,14 +373,14 @@ def _try_modes(w, kv, vocab, moe_off, layers, p):
     if V and w and not p["unified"]:
         fixed = need - w * LOCAL_HEADROOM          # KV и буферы движка, без весов
         share = min((V - fixed) / (w * LOCAL_HEADROOM), 1.0)
-        ram = w * (1 - share) * LOCAL_HEADROOM + RAM_RUNTIME_GIB
+        ram = w * (1 - share) * LOCAL_HEADROOM + RAM_RUNTIME_GIB + host * 0.5
         # Без числа слоёв делить модель между картой и оперативкой нечем: llama-server
         # получил бы -ngl 999 и грузил в карту всё — то есть ровно то, что в неё не влезает
         if share >= MIN_GPU_SHARE and ram <= R and layers:
             return {"mode": "partial", "vram_gib": round(V, 1), "ram_gib": round(ram, 1),
                     "gpu_share": round(share, 2), "ngl": int(layers * share)}
 
-    ram = (w + kv) * LOCAL_HEADROOM + RAM_RUNTIME_GIB
+    ram = (full + kv) * LOCAL_HEADROOM + RAM_RUNTIME_GIB
     if not p["unified"] and ram <= R:
         return {"mode": "cpu", "vram_gib": 0.0, "ram_gib": round(ram, 1)}
     return None
@@ -419,7 +424,7 @@ def fit(info, p):
         for ctx in _ctx_steps(ctx0):
             kv = kv0 * ctx / ctx0 if ctx0 else kv0
             moe_off = hfmodels.cpu_moe_estimate(info.get("moe"), w, kv, vocab)
-            res = _try_modes(w, kv, vocab, moe_off, layers, p)
+            res = _try_modes(w, kv, vocab, moe_off, layers, p, w * hfmodels.host_share(info.get("moe")))
             if res:
                 tries.append({**res, "ctx": ctx})
         res = None
@@ -478,14 +483,15 @@ INFO_TTL = 1800
 
 
 def model_info_cached(ref, ctx=None, token=None, measure=True):
-    key = (hfmodels.normalize_ref(ref), ctx, measure)
+    # токен — часть ключа: после ввода HF_TOKEN карточка закрытой модели должна перечитаться
+    key = (hfmodels.normalize_ref(ref), ctx, measure, token or "")
     with _INFO_LOCK:
         hit = _INFO.get(key)
         if not hit and ctx:
             # модель, прочитанная без явного контекста, — та же запись, если её контекст
             # по умолчанию совпал с запрошенным: перечитывать репозиторий незачем
             hit = next((v for k, v in _INFO.items()
-                        if k[0] == key[0] and k[2] == measure and v[1].get("ctx") == int(ctx)), None)
+                        if k[0] == key[0] and k[2:] == key[2:] and v[1].get("ctx") == int(ctx)), None)
         if hit and time.time() - hit[0] < INFO_TTL:
             return hit[1]
     info = hfmodels.model_info(ref, ctx=ctx, token=token, measure=measure)

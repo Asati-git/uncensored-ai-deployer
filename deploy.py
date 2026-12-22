@@ -399,7 +399,8 @@ def tg(env, text):
     try:
         urllib.request.urlopen(req, timeout=20).read()
     except Exception as e:  # noqa
-        log(f"TG ошибка: {e}")
+        # в тексте некоторых ошибок стоит весь адрес запроса, а в нём — токен бота
+        log(f"TG ошибка: {str(e).replace(token, '***')}")
 
 
 # ───────── площадки аренды ─────────
@@ -581,6 +582,10 @@ def nap(sec, stop=None):
 # В .env можно задать свои LLAMA_TAG и LLAMA_SHA256; LLAMA_TAG=master — сборка с master.
 LLAMA_TAG = "b12843"
 LLAMA_SHA256 = "833c30427496d0f74c4807ab9fbf2d14a2f9a47e8756d74bdcba2b6cc897d965"
+# Для моделей, которых эта сборка ещё не знает: стабильный выпуск llama.cpp v1.2.0 (16.12.2026).
+# Остальные остаются на LLAMA_TAG — все замеры скорости и памяти сделаны на ней.
+LLAMA_TAG_NEXT = "b13368"
+LLAMA_SHA256_NEXT = "ded84158a9ea5af84349398dee449a17ab266584a2aa77ddfd1cf8dd7729cf82"
 
 
 def llama_tag(env):
@@ -594,6 +599,35 @@ def llama_tag(env):
     if sha and not re.fullmatch(r"[0-9a-f]{64}", sha):
         raise SystemExit("LLAMA_SHA256 в .env: 64 шестнадцатеричных символа")
     return tag, ("" if tag == "master" else sha)
+
+
+def llama_build(info, env, logf=log):
+    """
+    Какую сборку llama.cpp ставить под эту модель: (номер, sha256). Сверяем до аренды: сборка
+    старше модели скачает все веса и упадёт на загрузке. Берём нашу, если она модель знает,
+    иначе следующую закреплённую, иначе самую свежую. Не проверить (нет сети) — нашу.
+    """
+    tag, sha = llama_tag(env)
+    arch = info.get("arch") or ""
+    tok = hfmodels.gguf_tokenizer(info["repo_id"], info.get("gguf_file") or "", env.get("HF_TOKEN") or None)
+    why = hfmodels.llamacpp_unknown(tag, arch, tok)
+    if not why:
+        return tag, sha
+    if tag != LLAMA_TAG:
+        raise SystemExit(f"сборка llama.cpp {tag} (LLAMA_TAG в .env) не знает {why} этой модели — уберите "
+                         f"LLAMA_TAG из .env, тогда подходящая сборка подберётся сама")
+    newest = None
+    if hfmodels.llamacpp_unknown(LLAMA_TAG_NEXT, arch, tok) == "":
+        newest = (LLAMA_TAG_NEXT, LLAMA_SHA256_NEXT)
+    else:
+        cand = hfmodels.llamacpp_newest()
+        if cand and hfmodels.llamacpp_unknown(cand[0], arch, tok) == "":
+            newest = cand
+    if newest:
+        logf(f"llama.cpp {tag} не знает {why} — ставлю сборку новее: {newest[0]}")
+        return newest
+    raise SystemExit(f"llama.cpp не знает {why} модели {info['repo_id']} — ни в нашей сборке ({tag}), ни в "
+                     f"самой свежей. Возьмите другую GGUF-сборку этой модели или подождите обновления llama.cpp")
 
 
 def mtp_enabled(env, cfg=None):
@@ -677,8 +711,8 @@ def render_onstart(info, env, ctx=None, gguf_file=None, save=True):
         # значение по умолчанию: реальное приедет в env заказа,
         # когда станет известна VRAM выбранного сервера
         "__N_CPU_MOE__": "0",
-        "__LLAMA_TAG__": llama_tag(env)[0],
-        "__LLAMA_SHA256__": llama_tag(env)[1],
+        "__LLAMA_TAG__": (info.get("llama_build") or llama_tag(env))[0],
+        "__LLAMA_SHA256__": (info.get("llama_build") or llama_tag(env))[1],
         # Strata: закреплённый установщик и голова MTP под архитектуру модели
         "__STRATA_RELEASE__": hfmodels.STRATA_RELEASE,
         "__STRATA_SHA256__": hfmodels.STRATA_INSTALL_SHA256,
@@ -1125,7 +1159,7 @@ GPU_BW = [
     (r"rtx\s*pro\s*4000", 672), (r"rtx\s*pro\s*2000", 288),
     (r"5090", 1792), (r"5080", 960), (r"5070\s*ti", 896), (r"5070", 672), (r"5060", 448),
     # Hopper
-    (r"h200", 4800), (r"gh200", 4000), (r"h100.*nvl", 3900), (r"h100.*pcie", 2000), (r"h100|h800", 3350),
+    (r"gh200", 4000), (r"h200", 4800), (r"h100.*nvl", 3900), (r"h100.*pcie", 2000), (r"h100|h800", 3350),
     # Ada
     (r"(rtx\s*)?6000\s*ada|5880\s*ada", 960), (r"5000\s*ada", 576), (r"4500\s*ada", 432),
     (r"4000\s*ada", 360), (r"2000\s*ada", 224), (r"\bl40s?\b", 864), (r"\bl4\b", 300),
@@ -1173,7 +1207,7 @@ CPU_THREAD_GBS_DDR5 = 10.0
 # каналы) и выжимает из неё больше серверного: Ryzen 5 3600 на половине хоста отдал
 # экспертам 22 ГБ/с из 51 — по серверной формуле (0.35 × доля) выходило 9.
 RAM_EFF_DESKTOP = 0.45
-_DDR5_CPU = re.compile(r"epyc\s+9\d\d[45]|ryzen.*\b[79]\d\d\d|xeon.*(platinum|gold|silver|bronze)\s+[4-6]\d\d\d"
+_DDR5_CPU = re.compile(r"epyc\s+9\d\d[45]|ryzen.*\b[79]\d\d\d|xeon.*(platinum|gold|silver|bronze)\s+\d[4-6]\d\d"
                        r"|core.*ultra|i[3579]-1[2-4]\d\d\d", re.I)
 # Откалибровано по живым замерам: 4× RTX 5080 + Qwen3.8-27B Q8 — 30 ток/с (оценка 28);
 # GTX 1660 S + Qwen2.5-0.5B Q4 — 280 ток/с (оценка 277); RTX 5090 + Qwen3.8-Flash-Next
@@ -1232,7 +1266,8 @@ def _card_bw(spec, measured):
 _RAM_GEN = (
     (re.compile(r"epyc\s+9\d\d5", re.I), 12, 48.0),      # Turin, DDR5-6000
     (re.compile(r"epyc\s+9\d\d4", re.I), 12, 38.4),      # Genoa, DDR5-4800
-    (re.compile(r"xeon.*(platinum|gold|silver|bronze)\s+[4-6]\d\d\d", re.I), 8, 38.4),
+    # поколение Xeon Scalable — вторая цифра: Gold 6230 — второе (DDR4), Platinum 8480 — четвёртое
+    (re.compile(r"xeon.*(platinum|gold|silver|bronze)\s+\d[4-6]\d\d", re.I), 8, 38.4),
 )
 
 
@@ -1262,14 +1297,19 @@ def ram_layout(brief):
 def engine_threads(brief):
     """
     Сколько потоков возьмёт llama.cpp на этом сервере — то же правило, что в шаблоне запуска
-    (onstart_llamacpp.sh): доля хоста от 8 ядер — половина, меньше — на пару ядер меньше квоты
-    (квота контейнера обычно на ядро ниже заявленной). None — площадка ядра не сообщила.
+    (onstart_llamacpp.sh): от 8 физических ядер — половина, меньше — на ядро меньше квоты,
+    целый маленький хост — все ядра. Квота контейнера обычно на ядро ниже заявленной доли.
+    None — площадка ядра не сообщила.
     """
-    thr = brief.get("cpu_threads") or 0
+    thr = int(brief.get("cpu_threads") or 0)
     if not thr:
         return None
-    eff = thr * min(max(brief.get("host_share") or 1.0, 0.0), 1.0)
-    return max(int(eff - 1) // 2 if eff >= 8 else int(eff) - 2, 1)
+    share = min(max(brief.get("host_share") or 1.0, 0.0), 1.0)
+    phys = max(thr // 2, 1)
+    cores = phys if share >= 1 else min(phys, max(int(thr * share) - 1, 1))
+    if cores >= 8:
+        return cores // 2
+    return cores if cores >= phys or cores <= 2 else cores - 1
 
 
 def cpu_expert_gbs(brief):
@@ -1674,8 +1714,10 @@ def pick_currency(offer, balances, rates, forced=None):
     # Денег не хватает ни в одной валюте. Берём ту, где средства вообще есть: иначе Clore
     # ответит not_enough_balance про монету, которой у пользователя нет в принципе,
     # и причина отказа становится совершенно непонятной.
+    # Из нескольких — ту, которой хватит надольше: копеечный остаток одной монеты не должен
+    # закрывать оплату другой, где лежат настоящие деньги.
     held = [r for r in ranked if balances.get(r[0], 0) > 0]
-    return (held or ranked)[0]
+    return max(held, key=lambda r: balances[r[0]] / r[1]) if held else ranked[0]
 
 
 def wait_order_ready(clore, order_id, logf=log, timeout=ORDER_TIMEOUT, stop=None):
@@ -1827,6 +1869,26 @@ def remote_tail(host, port, lines=12, timeout=15):
              "-o", f"ConnectTimeout={timeout}", "-p", str(port), f"root@{host}", cmd],
             capture_output=True, text=True, timeout=timeout + 15,
             encoding="utf-8", errors="replace").stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def remote_fail(host, port, timeout=15):
+    """
+    Почему установка прервалась — по ssh. Обычно причину называет статус-порт, но он требует
+    python3 в образе: без него отказ приходил без текста, и негодный хост («не те карты») не
+    попадал в чёрный список, а очередь вставала с «дело не в серверах».
+    """
+    if not host or not port:
+        return ""
+    try:
+        return subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+             "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR",
+             "-o", f"ConnectTimeout={timeout}", "-p", str(port), f"root@{host}",
+             "cat /root/.fail 2>/dev/null"],
+            capture_output=True, text=True, timeout=timeout + 15,
+            encoding="utf-8", errors="replace").stdout.strip()[:300]
     except (OSError, subprocess.SubprocessError):
         return ""
 
@@ -2005,6 +2067,7 @@ def wait_api(url, key, logf=log, timeout=API_TIMEOUT, ssh_host=None, ssh_port=No
     last_poll = last_contact = time.time()
     mark = None                      # (время, байт) — точка отсчёта для замера скорости
     dl_zero = None                   # (время, байт) последнего прироста в стадии download
+    dl_restarts = 0                  # сколько раз скачивание начиналось заново
     prev = None                      # (время, байт) прошлого опроса — для текущей скорости
     while time.time() - t0 < timeout:
         check_stop(stop)
@@ -2033,6 +2096,8 @@ def wait_api(url, key, logf=log, timeout=API_TIMEOUT, ssh_host=None, ssh_port=No
                     last_sig, last_change = sig, now
                 last_text = text or last_text
                 if info.get("stage") == "failed":
+                    if not info.get("fail"):
+                        info["fail"] = remote_fail(ssh_host, ssh_port)
                     logf("⛔ установка на сервере завершилась ошибкой"
                          + (f": {info['fail']}" if info.get("fail") else ""))
                     if fail_box is not None:
@@ -2061,8 +2126,16 @@ def wait_api(url, key, logf=log, timeout=API_TIMEOUT, ssh_host=None, ssh_port=No
             # Стоит дольше DL_ZERO_LIMIT, а скачано меньше 90% — сервер скачать модель не может
             got_b = (info or {}).get("bytes") or 0
             if (info and info.get("stage") == "download"
-                    and not (total_gib and got_b >= total_gib * GIB_BYTES * 0.9)):
+                    # размер неизвестен — судим только по нулю: «байты не растут» тогда не
+                    # отличить от «всё скачано, ставится движок»
+                    and (got_b < total_gib * GIB_BYTES * 0.9 if total_gib else not got_b)):
                 if dl_zero is None or got_b > dl_zero[1]:
+                    dl_zero = (time.time(), got_b)
+                elif got_b < dl_zero[1] and dl_restarts < 3:
+                    # hf начал файл заново (так он делает после таймаута) — байты снова растут
+                    # с нуля. Раньше исправный сервер отменялся: до прежней отметки он не
+                    # успевал дойти за DL_ZERO_LIMIT. Больше трёх раз не прощаем
+                    dl_restarts += 1
                     dl_zero = (time.time(), got_b)
                 elif time.time() - dl_zero[0] > DL_ZERO_LIMIT:
                     logf(f"⛔ за {DL_ZERO_LIMIT // 60} мин скачивание весов не сдвинулось "
@@ -2199,13 +2272,19 @@ def opencode_config_path():
 def _read_config(path, logf=log):
     """Читает .json или .jsonc. Из .jsonc комментарии придётся потерять — предупреждаем."""
     try:
-        with open(path, encoding="utf-8") as f:
-            raw = f.read()
-    except OSError as e:
+        with open(path, "rb") as f:
+            data = f.read()
+        # Блокнот и PowerShell пишут BOM или UTF-16 — это тот же конфиг, а не испорченный
+        raw = data.decode("utf-16" if data[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+    except (OSError, UnicodeError) as e:
         logf(f"конфиг OpenCode {path} не читается ({e}) — переписываю заново")
         return {}
     try:
-        return json.loads(raw)
+        cfg = json.loads(raw)
+        if isinstance(cfg, dict):
+            return cfg
+        logf(f"конфиг OpenCode {path} — не объект JSON, переписываю заново")
+        return {}
     except ValueError:
         pass
     cleaned = _JSONC_RE.sub(lambda m: m.group(0) if m.group(0).startswith('"') else "", raw)
@@ -2213,6 +2292,8 @@ def _read_config(path, logf=log):
     cleaned = re.sub(r",(\s*[}\]])", r"\1", cleaned)
     try:
         cfg = json.loads(cleaned)
+        if not isinstance(cfg, dict):
+            raise ValueError("не объект JSON")
         logf(f"{os.path.basename(path)}: комментарии будут потеряны при записи")
         return cfg
     except ValueError as e:
@@ -2737,7 +2818,12 @@ def update_opencode(url, key, title=None, logf=log, ctx=None, engine=None, origi
             parent = os.path.dirname(path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-        prov = cfg.setdefault("provider", {}).setdefault(OPENCODE_PROVIDER, {})
+        # "provider": null и подобное допустимо в JSON, но setdefault его не заменит
+        if not isinstance(cfg.get("provider"), dict):
+            cfg["provider"] = {}
+        if not isinstance(cfg["provider"].get(OPENCODE_PROVIDER), dict):
+            cfg["provider"][OPENCODE_PROVIDER] = {}
+        prov = cfg["provider"][OPENCODE_PROVIDER]
         prov.setdefault("npm", OPENCODE_NPM)
         if title:
             # origin — где крутится модель: на сервере Clore или на этом ПК
@@ -2801,6 +2887,21 @@ def _active_orders(clore):
     return [o for o in clore.my_orders() if not o.get("expired")]
 
 
+def _orders_on(clore, sid, tries=3):
+    """
+    Активные заказы на сервере sid. Только что созданный заказ попадает в список с
+    задержкой, поэтому пустой ответ перепроверяем: стереть пометку PENDING_SERVER по первому
+    пустому списку значило потерять оплачиваемый заказ.
+    """
+    for n in range(tries):
+        if n:
+            time.sleep(POLL)
+        mine = [o for o in _active_orders(clore) if str(o.get("si")) == str(sid)]
+        if mine:
+            return mine
+    return []
+
+
 def cancel_pending(clore, logf=log, **kw):
     """
     Заказ, который создавался в момент обрыва: номера нет, есть только сервер
@@ -2811,7 +2912,7 @@ def cancel_pending(clore, logf=log, **kw):
     if not sid:
         return True
     try:
-        mine = [o for o in _active_orders(clore) if str(o.get("si")) == sid]
+        mine = _orders_on(clore, sid)
     except CloreError as e:
         logf(f"⛔ не смог проверить, остался ли заказ на сервере {sid}: {e}")
         return False
@@ -2825,6 +2926,27 @@ def cancel_pending(clore, logf=log, **kw):
     if ok:
         save_env_keys({"PENDING_SERVER": ""})
     return ok
+
+
+def prev_state(env):
+    """
+    Что вернуть в .env, если новый заказ не удался. У работающего прежнего заказа («арендовать
+    ещё один сервер») — вместе с его моделью и паролем ssh: иначе карточка показывала старый
+    сервер с моделью неудавшегося деплоя, а войти на него по паролю было уже нельзя.
+    """
+    prev = {k: env.get(k) or "" for k in ("ORDER", "SERVER", "API_URL", "SSH")}
+    if prev["ORDER"]:
+        prev.update({k: env[k] for k in ("MODEL_REPO", "MODEL_NAME", "ENGINE", "CTX", "SSH_PASSWORD")
+                     if env.get(k)})
+    return prev
+
+
+def restore_prev(prev, **extra):
+    """Вернуть в .env прежний заказ — если его не отменили, пока ставился новый."""
+    o = history.orders().get(str(prev.get("ORDER") or ""))
+    if o and not history.is_open(o):
+        prev = {"ORDER": "", "SERVER": "", "API_URL": "", "SSH": ""}
+    save_env_keys({**prev, **extra})
 
 
 def _check_leftovers(clore, env, force, logf=log):
@@ -2849,7 +2971,7 @@ def _check_leftovers(clore, env, force, logf=log):
     if race:
         save_env_keys({"RACE_ORDERS": ""})
     if pending:
-        mine = [o for o in active if str(o.get("si")) == pending]
+        mine = [o for o in active if str(o.get("si")) == pending] or _orders_on(clore, pending)
         if mine:
             raise SystemExit(f"на сервере {pending} остался заказ {mine[0].get('id')} от "
                              f"прерванного деплоя — он оплачивается. Отмените его: "
@@ -2990,7 +3112,8 @@ def _deploy(cfg, env=None, logf=log):
                         info.get("vocab") or 0)
             logf(f"квант выбран вручную: {opt['label'].split('/')[-1]}")
         else:
-            logf(f"⚠️ кванта {chosen} нет в репозитории — беру по умолчанию")
+            logf(f"⚠️ кванта {chosen} нет среди подходящих (его убрали из репозитория или он ниже "
+                 f"Q4_K_M) — беру по умолчанию")
             cfg = {**cfg, "gguf_file": None}
     pref = engine_pref(env, cfg)
     if info.get("strata") and not hfmodels.strata_quant_ok(info.get("gguf_file")):
@@ -3007,6 +3130,8 @@ def _deploy(cfg, env=None, logf=log):
         raise SystemExit(f"Strata эту модель или квант не поднимает (архитектура «{info.get('arch') or '?'}», "
                          f"квант {str(info.get('gguf_file') or '?').split('/')[-1]}) — движки Strata есть "
                          f"только для: " + ", ".join(r["title"] for r in hfmodels.STRATA_ARCHS.values()))
+    if info["engine"] == hfmodels.ENGINE_LLAMACPP:
+        info["llama_build"] = llama_build(info, env, logf)
     logf(f"{info['repo_id']}: формат {info['format']}, движок {info['engine']}, "
          f"веса {info['weights_gib']} GiB, нужно ~{info['vram_gib']} GiB VRAM, контекст {info['ctx']}")
     page = f"https://huggingface.co/{info['repo_id']}"
@@ -3120,13 +3245,19 @@ def _deploy(cfg, env=None, logf=log):
         if not all(sid in known for sid in picked):
             # Выбранный руками сервер мог не пройти фильтры подбора (мало VRAM под этот
             # квант, медленная сеть, чёрный список) — ищем такие отдельно, без ограничений
+            # (в том числе без чёрного списка и порога надёжности: раньше такой сервер
+            # «не находился», и деплой врал, что его успели занять)
+            by_hand = {"blacklist": (), "min_reliability": 0}
             wide = find_offers(clore, 0, 0, None, forced_currency, None, order_type,
                                min_net=0, download_gib=info["weights_gib"], limit=10_000,
                                engine=info["engine"], quant=info.get("precision"),
-                               allow_old_gpu=True, check_driver=False)
+                               allow_old_gpu=True, check_driver=False, **by_hand)
             for o in wide:
                 if int(o["id"]) in picked:
                     known.setdefault(int(o["id"]), o)
+            for sid in blacklist_ids() & set(picked) & set(known):
+                logf(f"⚠️ сервер {sid} выбран вручную, хотя он в чёрном списке: раньше не поднялся "
+                     f"или качал слишком медленно")
             # Список мог быть из кэша минутной давности, а у некоторых площадок
             # предложения на секунды пропадают из выдачи и возвращаются: из двух запросов
             # подряд один сервер то есть, то нет. Перед тем как объявить сервер пропавшим,
@@ -3140,7 +3271,7 @@ def _deploy(cfg, env=None, logf=log):
                 for o in find_offers(clore, 0, 0, None, forced_currency, None, order_type,
                                      min_net=0, download_gib=info["weights_gib"], limit=10_000,
                                      engine=info["engine"], quant=info.get("precision"),
-                                     allow_old_gpu=True, check_driver=False):
+                                     allow_old_gpu=True, check_driver=False, **by_hand):
                     if int(o["id"]) in picked:
                         known.setdefault(int(o["id"]), o)
         gone = [sid for sid in picked if sid not in known]
@@ -3152,6 +3283,16 @@ def _deploy(cfg, env=None, logf=log):
         for o in offers:
             if not o.get("gpu_ok"):
                 logf(f"⚠️ сервер {o['id']} выбран вручную, но {o['gpu_note']}")
+        cap = cfg.get("max_price_usd")
+        if cap:
+            # сервер мог подорожать с тех пор, как его поставили в очередь: потолок — это потолок
+            dear = [o for o in offers if (o.get("price_used") or 0) > cap]
+            for o in dear:
+                logf(f"сервер {o['id']} стоит ${o['price_used']:.3f}/ч — дороже потолка ${cap:g}/ч, пропускаю")
+            offers = [o for o in offers if o not in dear]
+            if dear and not offers:
+                raise SystemExit(f"все выбранные серверы дороже потолка ${cap:g}/ч — поднимите "
+                                 f"«Цена ≤ $/ч» на вкладке «Сервер» или выберите другие")
     if not offers and picked:
         msg = ("ни один из выбранных серверов недоступен: "
                + ", ".join(str(s) for s in picked)
@@ -3226,6 +3367,8 @@ def _deploy(cfg, env=None, logf=log):
     # Заказ могут отменить руками, пока он поднимается. Без этой проверки деплой принимал
     # отменённый сервер за неподнявшийся и молча арендовал следующего кандидата.
     race = bool(cfg.get("race")) and len(candidates) > 1
+
+    no_ctx = []       # серверы, куда не влез полный контекст (см. none_fits)
 
     def plan(offer, lg):
         """Валюта, выгрузка экспертов и контекст под этот сервер. None — сервер не годится."""
@@ -3330,6 +3473,7 @@ def _deploy(cfg, env=None, logf=log):
         if full_ctx and fit_ctx < info["ctx"]:
             lg(f"⛔ полный контекст {info['ctx']} сюда не влезает (≈{fit_ctx}) — "
                f"включено «только полный контекст», не арендую")
+            no_ctx.append(offer["id"])
             return None
         if full_ctx:
             auto_ctx = False     # ровно -c полного контекста: урезать его подбору нельзя
@@ -3464,6 +3608,14 @@ def _deploy(cfg, env=None, logf=log):
         tg(env, "⛔ " + msg)
         raise SystemExit(msg)
 
+    def none_fits(tried):
+        """Почему не арендовали ничего, если причина одна на всех, — иначе None."""
+        if tried and len(no_ctx) >= tried:
+            return (f"полный контекст {info['ctx']} не влезает ни на один из {tried} серверов — заказов "
+                    f"не было. Снимите «только полный контекст» на вкладке «Сервер» (--full-ctx в "
+                    f"консоли), возьмите квант поменьше или карты крупнее")
+        return None
+
     def bring_up(offer, p, oid, lg, stp, report=None, on_access=None):
         """
         Ждёт, пока заказ получит адрес и модель ответит. Ничего не отменяет — это решает
@@ -3515,11 +3667,20 @@ def _deploy(cfg, env=None, logf=log):
         if outcome == "slow":
             # канал оказался в разы медленнее заявленного — сервер негодный
             return {"status": "fail", "why": "скачивание в разы медленнее заявленного",
-                    "reason": "медленная сеть"}
+                    "reason": "медленная сеть", "blacklist": True}
         # Не поднялся. Логи забираем до отмены: вместе с контейнером исчезнут и они
         tail = remote_tail(host, ssh_port, lines=40 if outcome == "failed" else 12)
         if outcome == "failed":
             # установочный скрипт сам сообщил об ошибке — ждать застоя незачем
+            if any("нет доступа к" in f or "на Hugging Face нет" in f for f in fail_box):
+                # Один сервер — ещё не приговор: у хоста бывает зеркало или сбой CDN. Так «файла
+                # нет» с одной карты остановило гонку, хотя соседняя этот файл уже скачала
+                seen, _ = hfmodels.can_download(info["repo_id"], info.get("gguf_file") or "config.json",
+                                                env.get("HF_TOKEN") or None)
+                if seen is not False:
+                    return {"status": "fail", "reason": "сервер не видит Hugging Face",
+                            "why": "сервер получил от Hugging Face отказ, хотя с этого компьютера файл "
+                                   "доступен — дело в сервере"}
             if any("нет доступа к" in f for f in fail_box):
                 # закрытая модель: на любом другом сервере будет то же самое
                 return {"status": "fail", "reason": "нет доступа к модели", "access_denied": True,
@@ -3542,6 +3703,20 @@ def _deploy(cfg, env=None, logf=log):
                 for f in fail_box:
                     if "движок не запустился" in f:
                         lg(f"причина: {f}")
+                if any("unknown pre-tokenizer" in f for f in fail_box):
+                    # на остальных серверах та же сборка llama.cpp
+                    return {"status": "fail", "reason": "движок старее модели",
+                            "why": "llama.cpp не знает токенизатор этой модели",
+                            "fatal": f"сборка llama.cpp не знает токенизатор {info['repo_id']} — нужна новее. "
+                                     f"Попробуйте LLAMA_TAG=master в .env"}
+                if any(re.search(r"not a model size Strata knows|files cannot be used as they are", f, re.I)
+                       for f in fail_box):
+                    # движок не знает саму модель — на любом другом сервере ответ тот же
+                    return {"status": "fail", "reason": "Strata не знает эту модель",
+                            "why": "Strata не поднимает модель такого размера",
+                            "fatal": f"Strata не поднимает {info['repo_id']}: такого размера модели она "
+                                     f"не знает. Выберите в карточке модели движок «llama.cpp» "
+                                     f"(в консоли --engine llamacpp) и разверните заново"}
                 if any(re.search(r"driver version is insufficient|cudaErrorInsufficientDriver|"
                                  r"no CUDA-capable|CUDA driver", f, re.I) for f in fail_box):
                     # драйвер хоста старее, чем нужно движку: на другом сервере поднимется
@@ -3592,6 +3767,11 @@ def _deploy(cfg, env=None, logf=log):
     def finish(offer, p, oid, api_url, ssh, status_url=None):
         """Модель поднялась: замер скорости, OpenCode, итог в лог и Telegram."""
         sid, usd, amount, currency = offer["id"], p["usd"], p["amount"], p["currency"]
+        # Номер и «поднялся» — первым делом, до замеров. Раньше запись шла последней: окно,
+        # закрытое во время замеров, или нечитаемый конфиг OpenCode оставляли рабочий сервер
+        # без неё, и сторож через 3 часа отменял его как «так и не поднялся»
+        save_env_keys({"ORDER": str(oid), "SERVER": str(sid), "API_URL": api_url, "SSH": ssh})
+        history.record("ready", order=oid, server=sid, api_url=api_url)
         # контекст мог подобрать сам движок — в .env и OpenCode пишем фактический
         real_ctx = order_model("", {}, api_url, api_key).get("ctx") or 0
         if real_ctx and real_ctx != p["fit_ctx"]:
@@ -3600,23 +3780,33 @@ def _deploy(cfg, env=None, logf=log):
         save_env_keys({"ORDER": str(oid), "SERVER": str(sid), "API_URL": api_url, "SSH": ssh,
                        "MODEL_REPO": info["repo_id"], "MODEL_NAME": MODEL_NAME,
                        "CTX": str(p["fit_ctx"]), "ENGINE": info["engine"]})
+        # «Стоп» во время замеров — тоже остановка этого деплоя: вызывающий отменит заказ
+        check_stop(stop)
         speed = bench(api_url, api_key)
+        check_stop(stop)
         if p["n_cpu_moe"]:
             # С экспертами в оперативке первый замер нечестно низкий: файл ещё не весь
             # в страничном кэше, и часть экспертов читается с диска. Замерено на живом
             # сервере: 8 ток/с сразу после старта против 19 через минуту прогрева.
             speed = max(speed or 0, bench(api_url, api_key) or 0) or None
         pp = bench_prompt(api_url, api_key)
+        check_stop(stop)
         tool_ok, tool_detail = tool_probe(api_url, api_key)
         place = server_placement(status_url)
+        check_stop(stop)
+        opencode_ok = False
         # при пакетных прогонах переключать OpenCode на каждую проверяемую модель незачем
         if not cfg.get("skip_opencode"):
-            update_opencode(api_url, api_key, info["repo_id"].split("/")[-1], logf,
-                            ctx=p["fit_ctx"], engine=info["engine"],
-                            timeout_ms=request_timeout_ms(p["fit_ctx"], pp),
-                            reasoning=(bool(info.get("reasoning_parser"))
-                                       if info["engine"] == hfmodels.ENGINE_VLLM
-                                       else True if info["engine"] == hfmodels.ENGINE_STRATA else None))
+            try:
+                update_opencode(api_url, api_key, info["repo_id"].split("/")[-1], logf,
+                                ctx=p["fit_ctx"], engine=info["engine"],
+                                timeout_ms=request_timeout_ms(p["fit_ctx"], pp),
+                                reasoning=(bool(info.get("reasoning_parser"))
+                                           if info["engine"] == hfmodels.ENGINE_VLLM
+                                           else True if info["engine"] == hfmodels.ENGINE_STRATA else None))
+                opencode_ok = True
+            except Exception as e:  # noqa — чужой конфиг не повод считать деплой неудачным
+                logf(f"⚠️ OpenCode не обновлён ({e.__class__.__name__}: {e}) — модель при этом работает: {api_url}")
         history.record("ready", order=oid, server=sid, api_url=api_url, ctx_real=p["fit_ctx"],
                        tps=round(speed, 1) if speed else None, pp_tps=round(pp) if pp else None,
                        tool_call={True: "ok", False: "fail"}.get(tool_ok, "unknown"),
@@ -3665,7 +3855,7 @@ def _deploy(cfg, env=None, logf=log):
         msg += [f"Сервер: {offer['gpu_count']}x {offer['gpu']}, ${usd:.3f}/ч "
                 f"(списание {amount:g} {currency})",
                 f"SSH: {ssh}", f"Баланс: ≈${bal:.2f} (~{hours})"]
-        if not cfg.get("skip_opencode"):
+        if opencode_ok:
             msg.append("OpenCode переключён (" + ", ".join(OPENCODE_CFG_USED)
                        + ") — перезапустите его.")
         # итог нужен в логе, а не только в Telegram: бот настроен далеко не у всех
@@ -3678,12 +3868,12 @@ def _deploy(cfg, env=None, logf=log):
 
     if race:
         return _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env,
-                            info, stop, logf)
+                            info, stop, logf, none_fits)
 
     # ── по очереди: не поднялся первый — берём следующий ──
     # Что лежало в .env до нас. С «арендовать ещё один» там номер работающего сервера:
     # если наша попытка не удалась, возвращаем его на место, а не стираем.
-    prev = {k: env.get(k) or "" for k in ("ORDER", "SERVER", "API_URL", "SSH")}
+    prev = prev_state(env)
 
     def track_seq(oid, sid):
         if oid:
@@ -3692,7 +3882,7 @@ def _deploy(cfg, env=None, logf=log):
             save_env_keys({"PENDING_SERVER": str(sid) if sid else ""})
 
     def release():
-        save_env_keys({**prev, "PENDING_SERVER": ""})
+        restore_prev(prev, PENDING_SERVER="")
 
     def access_seq(api_url, ssh):
         save_env_keys({"API_URL": api_url, "SSH": ssh, "MODEL_REPO": info["repo_id"],
@@ -3719,6 +3909,8 @@ def _deploy(cfg, env=None, logf=log):
                     f"{p['currency']}).\nСтавлю {info['engine']} и качаю {info['repo_id']} "
                     f"({info['weights_gib']} GiB).")
             res = bring_up(offer, p, oid, logf, stop, on_access=access_seq)
+            if res["status"] == "ready":
+                return finish(offer, p, oid, res["api_url"], res["ssh"], res.get("status_url"))
         except DeployStopped:
             # Остановили — отменяем заказ, который арендовал ЭТОТ деплой, и только его.
             # Раньше остановку обслуживал обработчик кнопки по номеру из .env: он мог
@@ -3741,12 +3933,14 @@ def _deploy(cfg, env=None, logf=log):
                 logf(f"⚠️ прервано во время аренды сервера {sid}: заказ мог успеть создаться. "
                      f"Запустите python stop.py — он проверит и отменит")
             raise
-        if res["status"] == "ready":
-            return finish(offer, p, oid, res["api_url"], res["ssh"], res.get("status_url"))
         # Заказ могли отменить снаружи (stop.py из соседнего окна): тогда «сервер не
-        # поднялся» — это не сбой, и арендовать следующий нельзя
+        # поднялся» — это не сбой, и арендовать следующий нельзя. Но номер в .env мог и
+        # просто смениться (в UI нажали «Использовать» на другом заказе) — тогда наш ещё
+        # оплачивается, поэтому отменяем его в любом случае: для уже снятого это не ошибка
         if str(load_env().get("ORDER") or "") != str(oid):
-            raise SystemExit(f"заказ {oid} отменён извне — очередь серверов дальше не идёт")
+            err = cancel_order_safe(clore, oid, None, logf)
+            raise SystemExit(f"заказ {oid} больше не текущий — очередь серверов дальше не идёт"
+                             + (f". ⛔ Отменить его не удалось, он оплачивается: {err}" if err else ""))
         logf(f"⛔ сервер {sid}: {res['why']} — отменяю заказ {oid}")
         history.record("fail", order=oid, server=sid, reason=res.get("reason"), why=res.get("why"))
         if res.get("blacklist"):
@@ -3780,8 +3974,9 @@ def _deploy(cfg, env=None, logf=log):
         if tried < len(candidates):
             logf("беру следующий сервер очереди")
 
-    tg(env, f"⛔ Не удалось арендовать ни один из {tried} серверов Clore.")
-    raise SystemExit(f"не удалось арендовать ни один из {tried} серверов")
+    msg = none_fits(tried) or f"не удалось арендовать ни один из {tried} серверов"
+    tg(env, "⛔ " + msg)
+    raise SystemExit(msg)
 
 
 # Гонка: сколько серверов держим, даже если они отстают от лидера, — на случай, если
@@ -3793,7 +3988,8 @@ RACE_CULL_SLACK = 120           # секунд: разницу меньше эт
 RACE_CULL_AFTER = 3 * 60        # столько сервер должен прокачать, прежде чем его судить
 
 
-def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, info, stop, logf):
+def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, info, stop, logf,
+                 none_fits=lambda n: None):
     """
     Параллельная установка: арендуем все выбранные серверы сразу, побеждает тот, где модель
     поднялась первой, остальные отменяем. Аренда считается по фактическому времени, поэтому проигравшие
@@ -3803,6 +3999,7 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
     import threading
     lock = threading.Lock()
     tracked = set()
+    halted = threading.Event()      # заказы гонки отменили снаружи — новых не берём
     total = (info.get("weights_gib") or 0) * GIB_BYTES
 
     def save_tracked():
@@ -3811,6 +4008,10 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
     def track(oid, sid):
         with lock:
             if oid:
+                # stop.py мог отменить всё, пока этот заказ создавался: запись ниже вернула бы
+                # старые номера, и гонка продолжила бы арендовать
+                if tracked and not (load_env().get("RACE_ORDERS") or "").strip():
+                    halted.set()
                 tracked.add(int(oid))
                 save_env_keys({"RACE_ORDERS": ",".join(str(o) for o in sorted(tracked)),
                                "PENDING_SERVER": ""})
@@ -3830,6 +4031,9 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
         # 1. арендуем всех. create_order у Clore не чаще раза в 5 с — это займёт минуту-две
         for offer in candidates:
             check_stop(stop)
+            # stop.py из другого окна уже отменил всё, что успели взять: брать новые нельзя
+            if halted.is_set() or (tracked and not (load_env().get("RACE_ORDERS") or "").strip()):
+                raise SystemExit("заказы параллельной установки отменены извне — новые серверы не арендую")
             sid = offer["id"]
             lg = (lambda s: (lambda m: logf(f"[{s}] {m}")))(sid)
             p = plan(offer, lg)
@@ -3837,11 +4041,14 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
                 continue
             oid = rent(offer, p, lg, track)
             if oid:
+                if halted.is_set():
+                    raise SystemExit("заказы параллельной установки отменены извне — новые серверы не арендую")
                 racers[int(oid)] = {"offer": offer, "p": p, "sid": sid, "lg": lg, "res": None,
                                     "cull": False, "bytes": 0, "rate": None, "stage": None,
                                     "dl0": None, "t0": time.time()}
         if not racers:
-            raise SystemExit(f"не удалось арендовать ни один из {len(candidates)} серверов")
+            raise SystemExit(none_fits(len(candidates))
+                             or f"не удалось арендовать ни один из {len(candidates)} серверов")
         tg(env, f"🚀 Clore: гонка на {len(racers)} серверах — {info['repo_id']} "
                 f"({info['weights_gib']} GiB). Оставлю самый быстрый")
         done = threading.Event()
@@ -3875,6 +4082,7 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
             t.start()
 
         finished = set()
+        broken = 0             # на скольких серверах движок упал на уже скачанных весах
         last_board = 0
         while True:
             if stop and stop():
@@ -3893,8 +4101,16 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
                     if drop(oid, r["sid"], res, r["lg"]) is None:
                         untrack(oid)
                     if res.get("model_problem"):
+                        broken += 1
                         r["lg"]("движок упал на скачанных весах — похоже, дело в модели; "
                                 "на остальных серверах, скорее всего, будет то же")
+                        if broken >= 2:
+                            # один сбой бывает и из-за хоста, два одинаковых — уже нет:
+                            # остальные только доплачивали бы за то же самое
+                            done.set()
+                            raise SystemExit("движок упал на скачанной модели на двух серверах — дело "
+                                             "в модели, контексте или движке. Гонка остановлена, все "
+                                             "её заказы отменены. Причина — в логе выше")
                     if res.get("arch_unknown"):
                         # llama.cpp не знает архитектуру файла — на других серверах тот же
                         # llama.cpp, ждать их бессмысленно: гонку заканчиваем сразу
@@ -3942,6 +4158,11 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
                                 else "неизвестно когда — скачивание почти стоит")
                         r["lg"](f"отстаёт: докачает через {when}, лидер — через "
                                 f"~{best / 60:.0f} мин. Отменяю, чтобы не платить зря")
+                        # не просто медленнее соседей, а вдвое хуже своего же обещания — в чёрный
+                        # список, как и в очереди: иначе подбор предложит его снова
+                        claim = min(net_est_of(r["offer"]) or 0, SPEED_CLAIM_CAP)
+                        if claim and r["rate"] * 8 / 1e6 < claim * SPEED_MIN_RATIO:
+                            blacklist_add(r["sid"], "скачивание в разы медленнее заявленного")
                         if cancel_order_safe(clore, oid, None, r["lg"]) is None:
                             untrack(oid)
             # сводка раз в две минуты: кто сколько скачал
@@ -3971,9 +4192,13 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
             else:
                 lg(f"⛔ заказ {oid} отменить не удалось — он оплачивается. Отмените его на "
                    f"вкладке «Заказы» или через stop.py")
-        save_env_keys({"RACE_ORDERS": ",".join(str(o) for o in sorted(tracked - {winner}))})
+        # победитель уходит из RACE_ORDERS и сразу становится текущим — одной записью: иначе
+        # закрытое в этот миг окно оставляло оплачиваемый сервер без номера в .env
+        win = ({"ORDER": str(winner), "SERVER": str(racers[winner]["sid"])}
+               if winner is not None else {})
+        save_env_keys({"RACE_ORDERS": ",".join(str(o) for o in sorted(tracked - {winner})), **win})
         if winner is not None and len(racers) > 1:
-            logf(f"остальные {len(racers) - 1} заказов гонки отменены")
+            logf(f"остальные заказы гонки отменены: {len(racers) - 1}")
 
     if winner is None:
         msg = f"ни на одном из {len(racers)} серверов модель не поднялась"
@@ -3982,7 +4207,16 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
     r = racers[winner]
     res = r["res"]
     logf(f"победил сервер {r['sid']} за {(time.time() - r['t0']) / 60:.0f} мин")
-    return finish(r["offer"], r["p"], winner, res["api_url"], res["ssh"], res.get("status_url"))
+    try:
+        return finish(r["offer"], r["p"], winner, res["api_url"], res["ssh"], res.get("status_url"))
+    except DeployStopped:
+        logf(f"деплой остановлен — отменяю заказ {winner}")
+        err = cancel_order_safe(clore, winner, None, logf)
+        if err is None:
+            restore_prev(prev_state(env))
+        else:
+            logf(f"⛔ заказ {winner} отменить не удалось — он оплачивается: {err}")
+        raise
 
 
 # ---------- CLI ----------

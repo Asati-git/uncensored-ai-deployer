@@ -19,6 +19,7 @@
 Стоимость — оценка: часы между арендой и закрытием × цена в час при аренде. Если площадка
 сообщила, сколько списано по заказу (Clore — поле spend), берём это число.
 """
+import contextlib
 import json
 import os
 import threading
@@ -31,13 +32,48 @@ _LOCK = threading.Lock()
 KEEP_DAYS = 180
 
 
+@contextlib.contextmanager
+def _file_lock(limit=5.0):
+    """
+    Журнал дописывают сразу несколько процессов: UI, deploy.bat, сторож, stop.py. На Windows
+    одновременная дозапись затирает чужие строки, а потерянное «поднялся» — это сервер,
+    который сторож сочтёт мёртвым. Не дождались замка — пишем без него: событие важнее.
+    """
+    path, fd, t0 = HISTORY_PATH + ".lock", None, time.monotonic()
+    while time.monotonic() - t0 < limit:
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            try:
+                if time.time() - os.path.getmtime(path) > 10:     # замок упавшего процесса
+                    os.remove(path)
+                    continue
+            except OSError:
+                pass
+            time.sleep(0.02)
+        except PermissionError:       # Windows: замок в этот миг удаляют
+            time.sleep(0.02)
+        except OSError:
+            break
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+
 def record(event, at=None, **fields):
     """Дописать событие (at — когда оно случилось, если не сейчас). Сбой записи журнала
     никогда не ломает деплой."""
     row = {"t": round(at or time.time(), 1), "event": event}
     row.update({k: v for k, v in fields.items() if v is not None})
     try:
-        with _LOCK:
+        with _LOCK, _file_lock():
             with open(HISTORY_PATH, "a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     except OSError:
@@ -48,7 +84,9 @@ def record(event, at=None, **fields):
 def load():
     rows = []
     try:
-        with open(HISTORY_PATH, encoding="utf-8") as f:
+        # errors: строка, оборванная посреди русской буквы, не должна ронять весь журнал, а с
+        # ним и сторожа простоя
+        with open(HISTORY_PATH, encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -78,7 +116,8 @@ def orders(rows=None):
             o["t_rent"] = r["t"]
         elif ev == "ready":
             o.update({k: v for k, v in r.items() if k not in ("event", "t")})
-            o["t_ready"] = r["t"]
+            # «поднялся» пишется дважды: сразу и потом с замерами — время берём первое
+            o.setdefault("t_ready", r["t"])
             o["outcome"] = "ready"
         elif ev == "fail":
             o["fail_reason"] = r.get("reason") or r.get("why")
