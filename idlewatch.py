@@ -283,9 +283,8 @@ def _cancel(env, oid, w, how, why, logf, s=None):
     fresh = deploy.load_env()
     if str(fresh.get("ORDER") or "") == str(oid):
         deploy.save_env_keys({"ORDER": "", "SERVER": "", "API_URL": "", "SSH": ""})
-    race = [x for x in (fresh.get("RACE_ORDERS") or "").split(",") if x.strip()]
-    if str(oid) in race:
-        deploy.save_env_keys({"RACE_ORDERS": ",".join(x for x in race if x != str(oid))})
+    if str(oid) in deploy.env_list(fresh, "RACE_ORDERS"):
+        deploy.env_list_edit("RACE_ORDERS", drop=[oid])
     o = history.orders().get(str(oid)) or {}
     spent = history.cost(o) if o else 0
     what = deploy.short_gpu(w.get("gpu") or "", w.get("gpu_count") or 1) or "сервер"
@@ -333,6 +332,7 @@ def tick(env=None, logf=None, now=None, state=None, active_ids=None, active_ts=N
             s["missing"] = s.get("missing", 0) + 1
             if s["missing"] >= GONE_CHECKS:
                 history.record("end", order=oid, how="gone", at=s.get("seen") or now)
+                deploy.opencode_forget(oid, lambda m: _log(m, logf))
                 st.pop(oid, None)
                 continue
         if confirmed:

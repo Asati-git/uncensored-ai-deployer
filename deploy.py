@@ -22,6 +22,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -277,16 +278,20 @@ def load_env():
 _ENV_LOCK = threading.RLock()
 
 
-@contextlib.contextmanager
 def _env_guard():
     """
     Запись .env — это «прочитал, изменил, записал». Без блокировки два писателя (поток
     деплоя и сохранение настроек в UI, либо UI и stop.py) затирали изменения друг друга:
-    терялся номер заказа, а с ним и возможность его отменить. Поток — через RLock,
-    соседний процесс — через файл-замок.
+    терялся номер заказа, а с ним и возможность его отменить.
     """
-    with _ENV_LOCK:
-        lockp, fd, t0 = ENV_PATH + ".lock", None, time.monotonic()
+    return _file_guard(ENV_PATH + ".lock", _ENV_LOCK)
+
+
+@contextlib.contextmanager
+def _file_guard(lockp, tlock):
+    """Один писатель за раз: поток — через RLock, соседний процесс — через файл-замок."""
+    with tlock:
+        fd, t0 = None, time.monotonic()
         while True:
             try:
                 fd = os.open(lockp, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -356,6 +361,115 @@ def _save_env_keys(updates: dict):
         os.remove(tmp)
     except OSError:
         pass
+
+
+def env_list(env, key):
+    """Список через запятую из .env: RACE_ORDERS, PENDING_SERVER."""
+    return [x.strip() for x in (env.get(key) or "").split(",") if x.strip()]
+
+
+def env_list_edit(key, add=(), drop=(), **extra):
+    """
+    Добавить и убрать свои записи в списке .env, не трогая чужие, — и тем же разом записать
+    extra. Деплоев бывает несколько сразу: раньше каждый писал список целиком и стирал
+    номера чужих заказов, а с ними и возможность их отменить.
+    """
+    drop = {str(x) for x in drop if x}
+    with _env_guard():
+        cur = env_list(load_env(), key)
+        new = [x for x in cur if x not in drop]
+        new += [str(x) for x in add if x and str(x) not in new]
+        _save_env_keys({key: ",".join(new), **extra})
+
+
+# Заказы и серверы деплоев, идущих в этом процессе: {заказ: деплой}, {сервер: деплой}
+_LIVE = {"orders": {}, "servers": {}}
+_LIVE_LOCK = threading.Lock()
+
+
+def live_orders(job=None):
+    """Заказы идущих деплоев (или одного из них): они не «забытые», их кто-то ведёт."""
+    with _LIVE_LOCK:
+        return {o for o, j in _LIVE["orders"].items() if job is None or j == job}
+
+
+def live_job(order_id):
+    """Какой из идущих деплоев ведёт этот заказ (None — никакой)."""
+    with _LIVE_LOCK:
+        return _LIVE["orders"].get(int(order_id))
+
+
+def forget_live(order_id):
+    """Заказ отменили вручную: за деплоем он больше не числится."""
+    with _LIVE_LOCK:
+        _LIVE["orders"].pop(int(order_id), None)
+
+
+def live_servers():
+    with _LIVE_LOCK:
+        return set(_LIVE["servers"])
+
+
+class Tracker:
+    """
+    Заказы одного деплоя. Пока модель ставится, их номера лежат в RACE_ORDERS — оттуда их
+    найдёт и отменит stop.py, даже если программа упадёт. «Текущим» (ORDER) заказ становится
+    в finish(), когда модель ответила: до этого в .env остаётся прежний работающий сервер.
+    """
+
+    def __init__(self, provider, job=None):
+        self.provider, self.job = provider, job
+        self.orders, self.pending = set(), None
+        self.halted = threading.Event()          # заказы отменили снаружи — новых не берём
+        self.lock = threading.Lock()
+
+    def __call__(self, oid, sid):
+        """oid — заказ создан; только sid — сейчас создаётся; ничего — не создался."""
+        with self.lock:
+            was, self.pending = self.pending, None
+            if oid:
+                # stop.py мог отменить всё, пока этот заказ создавался
+                if self.orders and not self.alive():
+                    self.halted.set()
+                self.orders.add(int(oid))
+                with _LIVE_LOCK:
+                    _LIVE["orders"][int(oid)] = self.job
+                env_list_edit("RACE_ORDERS", add=[oid])     # сначала номер, потом снимаем пометку
+            elif sid:
+                self.pending = f"{sid}@{self.provider}"
+                with _LIVE_LOCK:
+                    _LIVE["servers"][int(sid)] = self.job
+            if was or self.pending:
+                env_list_edit("PENDING_SERVER", add=[self.pending], drop=[was])
+
+    def alive(self):
+        """Остался ли в .env хоть один наш заказ."""
+        return any(str(o) in env_list(load_env(), "RACE_ORDERS") for o in self.orders)
+
+    def has(self, oid):
+        return str(oid) in env_list(load_env(), "RACE_ORDERS")
+
+    def drop(self, oid, **extra):
+        """Заказ отменён (или стал текущим — тогда extra несёт его данные)."""
+        with self.lock:
+            self.orders.discard(int(oid))
+            env_list_edit("RACE_ORDERS", drop=[oid], **extra)
+        if not extra:            # ставший текущим ещё замеряется — до конца он числится за деплоем
+            with _LIVE_LOCK:
+                _LIVE["orders"].pop(int(oid), None)
+
+    def back(self, oid, **extra):
+        """Заказ снова только наш: деплой остановили, когда он уже стал текущим."""
+        with self.lock:
+            self.orders.add(int(oid))
+            env_list_edit("RACE_ORDERS", add=[oid], **extra)
+
+    def close(self):
+        """Деплой закончился. Что осталось в .env — не отменённое, его покажет UI."""
+        with _LIVE_LOCK:
+            for kind in _LIVE.values():
+                for k in [k for k, j in kind.items() if j is self.job or j == self.job]:
+                    kind.pop(k, None)
 
 
 def log(msg):
@@ -431,7 +545,7 @@ register_provider("clore", "Clore", "CLORE_API_KEY",
 PRESET_PATH = os.environ.get("UNCENSORED_PRESET") or os.path.join(HERE, "preset.json")
 PRESET_FIELDS = ("model", "gguf_file", "ctx", "max_price", "provider", "order_type",
                  "currency", "cpu_moe", "full_ctx", "gpu_filter", "min_net", "min_ram", "old_gpu",
-                 "sort", "image", "engine")
+                 "sort", "image", "engine", "slow_region")
 
 
 def load_preset():
@@ -489,6 +603,7 @@ def preset_cfg(p):
                         else _pnum(p.get("min_net"))),
             "min_ram": _pnum(p.get("min_ram")),
             "allow_old_gpu": bool(p.get("old_gpu")),
+            "slow_region": bool(p.get("slow_region")),
             "sort": p.get("sort") if p.get("sort") in ("value", "price") else None,
             "image": (p.get("image") or "").strip() or None,
             "engine": p.get("engine") if p.get("engine") in ("strata", "llamacpp") else None}
@@ -1449,6 +1564,15 @@ def disk_gb(server):
     return val * 1024 if unit == "TB" else val / 1024 if unit == "MB" else val
 
 
+# Откуда Hugging Face почти не качается, что бы ни показывал замер площадки. По 13 адресам за
+# 2026-12-22: США, Корея, Вьетнам — 650–5000 Мбит/с, Китай — 1–390 при заявленных 700–1700.
+_SLOW_REGION = re.compile(r"(^|[\s,])(CN|China)\s*$", re.I)
+
+
+def slow_region(location):
+    return bool(_SLOW_REGION.search(str(location or "")))
+
+
 def net_est_of(brief):
     """Ожидаемая скорость сети: медиана замеров, если она есть, иначе последний замер."""
     return brief.get("net_down_est") or brief.get("net_down") or 0
@@ -1489,7 +1613,7 @@ def find_offers(clore, need_vram, need_disk, max_price_usd=None, pay_currency=No
                 gpu_filter=None, order_type="on-demand", min_net=MIN_NET_DOWN_MBPS,
                 download_gib=0, limit=25, engine=None, quant=None, allow_old_gpu=False,
                 balance_usd=None, min_reliability=MIN_RELIABILITY, spread=False,
-                hidden=None, blacklist=None, need_ram=0, cpu_moe=False, servers=None,
+                hidden=None, blacklist=None, need_ram=0, cpu_moe=False, servers=None, allow_slow_region=False,
                 read_gpu_gib=0.0, read_ram_gib=0.0, sort="value", moe_fit=None, check_driver=True):
     """
     Серверы, которые вместят модель, отсортированные по цене в USD с учётом времени скачивания.
@@ -1527,16 +1651,23 @@ def find_offers(clore, need_vram, need_disk, max_price_usd=None, pay_currency=No
         servers = clore.marketplace()
     rates = clore.currency_rates(servers)
     banned = blacklist_ids() if blacklist is None else {int(x) for x in blacklist}
+    busy, speeds = live_servers(), history.site_speeds()
     skip = hidden if hidden is not None else {}
     bump = lambda k: skip.__setitem__(k, skip.get(k, 0) + 1)  # noqa: E731
     out = []
     for s in servers:
         if s.get("rented"):
             continue
+        if int(s.get("id", -1)) in busy:
+            continue                     # на нём прямо сейчас ставится другая модель
         if int(s.get("id", -1)) in banned:
             bump("в чёрном списке")
             continue
         b = server_brief(s, rates)
+        b["slow_region"] = slow_region(b.get("location"))
+        if b.get("site") in speeds:
+            # отсюда уже качали: своему замеру верим больше, чем заявленному
+            b["net_down_est"], b["net_measured"] = round(speeds[b["site"]], 1), True
         spot = order_type == "spot"
         price = b["spot_price_usd"] if spot else b["price_usd"]
         if price is None or price <= 0:
@@ -1575,6 +1706,9 @@ def find_offers(clore, need_vram, need_disk, max_price_usd=None, pay_currency=No
             continue
         if need_disk and disk_gb(s) and disk_gb(s) < need_disk:
             bump("мало места на диске")
+            continue
+        if b["slow_region"] and not allow_slow_region:
+            bump("в Китае — Hugging Face оттуда почти не качается")
             continue
         if min_net and net_est_of(b) and net_est_of(b) < min_net:
             bump("медленная сеть")
@@ -1929,6 +2063,7 @@ def cancel_order_safe(clore, order_id, reason=None, logf=log, attempts=4, pause=
         try:
             clore.cancel_order(order_id, reason)
             history.record("end", order=order_id, how=how or "cancel")
+            opencode_forget(order_id, logf)
             return None
         except Exception as e:  # noqa — отмена это деньги: ни одна ошибка не обрывает повторы
             err = e
@@ -1937,6 +2072,7 @@ def cancel_order_safe(clore, order_id, reason=None, logf=log, attempts=4, pause=
             if order is None or order.get("expired"):
                 logf(f"заказ {order_id} уже неактивен на стороне Clore — отменять нечего")
                 history.record("end", order=order_id, how="gone")
+                opencode_forget(order_id, logf)
                 return None
         except Exception:  # noqa
             pass
@@ -1955,7 +2091,7 @@ def cancel_or_halt(clore, env, order_id, reason, logf=log):
     if err is None:
         return
     msg = (f"заказ {order_id} не удалось отменить ({err}) — он продолжает оплачиваться. "
-           f"Номер оставлен в .env: отмените его кнопкой «Отменить заказ» или stop.py. "
+           f"Номер оставлен в .env: отмените его на вкладке «Заказы» или stop.py. "
            f"К следующему серверу не перехожу")
     tg(env, "⛔ " + msg)
     raise SystemExit(msg)
@@ -2188,9 +2324,15 @@ _OPENCODE_NAMES = ("opencode.json", "opencode.jsonc", "config.json")
 # Комментарии в .jsonc: убираем только вне строк, иначе «https://…» режется пополам
 _JSONC_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
 
-# Идентификатор провайдера в конфиге. Совпадает с MODEL_NAME намеренно: в списке моделей
-# OpenCode это выглядит как «uncensored/uncensored», и искать нужно одно слово.
+# У каждой модели в конфиге свой провайдер: uncensored-<модель>. Раньше он был один на всех
+# («uncensored»), и второй арендованный сервер затирал адрес первого: обе сессии OpenCode
+# молча оказывались на одной модели. Имя — от модели, а не от заказа: арендовали её снова —
+# старые сессии продолжают с ней работать. Голый «uncensored» — запись прошлых версий.
 OPENCODE_PROVIDER = MODEL_NAME
+# модель этого ПК: запущена всегда одна и на постоянном порту, поэтому и запись одна
+OPENCODE_LOCAL = f"{OPENCODE_PROVIDER}-pc"
+LOCAL_ORIGIN = "мой ПК"
+_OPENCODE_LOCK = threading.RLock()
 # Драйвер OpenAI-совместимого API. В схеме v1 поле называется npm, в v2 — package, и
 # пакеты AI SDK там идут с префиксом «aisdk:» (https://opencode.ai/v2/docs/migrate-v1/).
 OPENCODE_NPM = "@ai-sdk/openai-compatible"
@@ -2315,7 +2457,107 @@ def _opencode_managed():
     return "/etc/opencode"
 
 
-def _unhide_provider(cfg):
+def _opencode_guard():
+    """Два деплоя, закончившие одновременно, не должны затереть модели друг друга."""
+    return _file_guard(os.path.join(tempfile.gettempdir(), "uncensoredai-opencode.lock"),
+                       _OPENCODE_LOCK)
+
+
+def _opencode_ours(cfg):
+    """Наши провайдеры в конфиге (обе схемы): {id: {"url", "key", "title", "local"}}."""
+    out = {}
+    for section, opts in (("providers", "settings"), ("provider", "options")):
+        provs = cfg.get(section)
+        for pid, p in (provs.items() if isinstance(provs, dict) else ()):
+            if not isinstance(p, dict):
+                continue
+            models = p.get("models") if isinstance(p.get("models"), dict) else {}
+            # чужой провайдер с похожим именем: у наших модель всегда называется MODEL_NAME
+            if pid != OPENCODE_PROVIDER and not (pid.startswith(OPENCODE_PROVIDER + "-")
+                                                 and MODEL_NAME in models):
+                continue
+            o = p.get(opts) if isinstance(p.get(opts), dict) else {}
+            m = models.get(MODEL_NAME) if isinstance(models.get(MODEL_NAME), dict) else {}
+            title = str(m.get("name") or "")
+            out[pid] = {"url": o.get("baseURL") or "", "key": o.get("apiKey") or "",
+                        "title": "" if title == MODEL_NAME else title,
+                        "local": (pid == OPENCODE_LOCAL
+                                  or str(p.get("name") or "").endswith(f"({LOCAL_ORIGIN})"))}
+    return out
+
+
+def _opencode_known(paths):
+    """Наши провайдеры из всех конфигов сразу; главный конфиг важнее остальных."""
+    out = {}
+    for path in reversed(paths):
+        if os.path.isfile(path):
+            out.update(_opencode_ours(_read_config(path, lambda *_: None)))
+    return out
+
+
+def _order_urls():
+    """Адреса API из журнала аренд: (ещё арендованные, уже закрытые)."""
+    known = [o for o in history.orders().values() if o.get("api_url")]
+    rented = {o["api_url"] for o in known if history.is_open(o)}
+    return rented, {o["api_url"] for o in known} - rented
+
+
+def _opencode_drop(cfg, pids):
+    """Убрать провайдеров из обеих схем. True — в конфиге что-то изменилось."""
+    hit = False
+    for section in ("provider", "providers"):
+        if isinstance(cfg.get(section), dict):
+            for pid in pids:
+                hit = cfg[section].pop(pid, None) is not None or hit
+    return hit
+
+
+def _opencode_pick_id(ours, url, title, local=False):
+    """
+    Под каким id записать модель. Этот сервер уже прописан — id прежний, чтобы открытые
+    сессии его не потеряли. Та же модель на втором живом сервере получает хвост -2.
+    """
+    if local:
+        return next((pid for pid, e in ours.items() if e["local"]), OPENCODE_LOCAL)
+    for pid, e in ours.items():
+        if e["url"] == url and not e["local"]:
+            return pid
+    slug = re.sub(r"[^a-z0-9]+", "-", (title or "").lower()).strip("-")
+    base = f"{OPENCODE_PROVIDER}-{slug}" if slug else OPENCODE_PROVIDER
+    pid, n = base, 1
+    while pid in ours:
+        n += 1
+        pid = f"{base}-{n}"
+    return pid
+
+
+def opencode_forget(order_id, logf=log):
+    """
+    Заказ закрыт — его модели в списке OpenCode больше не место: адрес мёртвый. Остальные
+    записи не трогаем. Зовётся после отмены заказа, поэтому сбой здесь ничего не ломает.
+    """
+    try:
+        url = (history.orders().get(str(order_id)) or {}).get("api_url")
+        if not url or url in _order_urls()[0]:
+            return
+        gone = set()
+        with _opencode_guard():
+            for path in opencode_configs(create=False):
+                cfg = _read_config(path, lambda *_: None)
+                ours = _opencode_ours(cfg)
+                pids = [pid for pid, e in ours.items() if e["url"] == url and not e["local"]]
+                if pids and _opencode_drop(cfg, pids):
+                    _backup_config(path, logf)
+                    _write_json_atomic(os.path.realpath(path), cfg)
+                    gone.update(ours[pid]["title"] or pid for pid in pids)
+        if gone:
+            logf("из списка моделей OpenCode убрано (сервер отменён): " + ", ".join(sorted(gone)))
+    except Exception as e:  # noqa
+        logf(f"конфиг OpenCode не почищен после отмены заказа {order_id} "
+             f"({e.__class__.__name__}: {e})")
+
+
+def _unhide_provider(cfg, pid):
     """
     Снимает блокировки, из-за которых OpenCode не покажет провайдера, даже когда он
     прописан правильно. Возвращает список того, что пришлось починить.
@@ -2330,13 +2572,13 @@ def _unhide_provider(cfg):
     """
     fixed = []
     dis = cfg.get("disabled_providers")
-    if isinstance(dis, list) and OPENCODE_PROVIDER in dis:
-        cfg["disabled_providers"] = [x for x in dis if x != OPENCODE_PROVIDER]
-        fixed.append(f"«{OPENCODE_PROVIDER}» был в disabled_providers — убрал")
+    if isinstance(dis, list) and pid in dis:
+        cfg["disabled_providers"] = [x for x in dis if x != pid]
+        fixed.append(f"«{pid}» был в disabled_providers — убрал")
     en = cfg.get("enabled_providers")
-    if isinstance(en, list) and OPENCODE_PROVIDER not in en:
-        cfg["enabled_providers"] = [*en, OPENCODE_PROVIDER]
-        fixed.append(f"задан enabled_providers без «{OPENCODE_PROVIDER}» — дописал, "
+    if isinstance(en, list) and pid not in en:
+        cfg["enabled_providers"] = [*en, pid]
+        fixed.append(f"задан enabled_providers без «{pid}» — дописал, "
                      f"иначе включены только перечисленные")
     return fixed
 
@@ -2408,9 +2650,10 @@ def _opencode_variants(effort):
     return out
 
 
-def _sync_v2_provider(cfg, url, key, title, ctx, effort=None, timeout_ms=None, keep=False):
+def _sync_v2_provider(cfg, pid, name, url, key, title, ctx, effort=None, timeout_ms=None,
+                      keep=False):
     """
-    Если конфиг уже переехал на схему v2 (ключ `providers`), обновляем и её.
+    Если наши записи в конфиге уже переехали на схему v2 (ключ `providers`), пишем и в неё.
 
     Сами такую секцию НЕ создаём. Формы нельзя смешивать: в v2-блоке с полем `npm`
     OpenCode молча теряет и npm, и baseURL, и запуск падает на «Unsupported package»
@@ -2422,14 +2665,15 @@ def _sync_v2_provider(cfg, url, key, title, ctx, effort=None, timeout_ms=None, k
     и ключ, так что чья бы форма ни победила при слиянии, результат верный. Удалить —
     значит сломать конфиг тому, кто откатится на прошлую версию OpenCode.
     """
-    v2 = cfg.get("providers")
-    prov = v2.get(OPENCODE_PROVIDER) if isinstance(v2, dict) else None
-    if not isinstance(prov, dict):
-        return False
+    if not isinstance(cfg["providers"].get(pid), dict):
+        cfg["providers"][pid] = {}
+    prov = cfg["providers"][pid]
     prov["package"] = OPENCODE_PKG_V2
-    if title:
-        prov["name"] = f"{title} (Clore)"
-    settings = prov.setdefault("settings", {})
+    if name:
+        prov["name"] = name
+    if not isinstance(prov.get("settings"), dict):
+        prov["settings"] = {}
+    settings = prov["settings"]
     settings["baseURL"] = url
     settings["apiKey"] = key
     # в v2 таймауты живут в settings — те же поля и единицы, что в v1-options
@@ -2450,7 +2694,6 @@ def _sync_v2_provider(cfg, url, key, title, ctx, effort=None, timeout_ms=None, k
     if keep:
         # v2-аналог v1-поля interleaved
         prov["models"][MODEL_NAME]["compatibility"] = {"reasoningField": REASONING_FIELD}
-    return True
 
 
 # ───────── Claude Code / Claude Desktop ─────────
@@ -2769,11 +3012,15 @@ def _write_json_atomic(path, data):
 def update_opencode(url, key, title=None, logf=log, ctx=None, engine=None, origin="Clore",
                     timeout_ms=None, reasoning=None):
     """
-    Прописывает провайдера во все конфиги OpenCode, какие есть в системе. Именно во все:
+    Добавляет модель во все конфиги OpenCode, какие есть в системе. Именно во все:
     OpenCode складывает конфиги из нескольких мест, и забытый провайдер со старым адресом
     в соседнем файле может пережить обновление главного.
+
+    Модели других работающих серверов остаются в списке: в одной сессии можно выбрать одну,
+    во второй — другую. Убираются только записи, чей заказ закрыт в нашем журнале.
     """
     paths = opencode_configs()
+    is_local = origin == LOCAL_ORIGIN
     ctx = int(ctx or DEFAULT_CTX)
     timeout_ms = int(timeout_ms or OPENCODE_TIMEOUT_MS)
     # OPENCODE_CONFIG_DIR не дополняет глобальный конфиг, а заменяет его целиком:
@@ -2798,77 +3045,114 @@ def update_opencode(url, key, title=None, logf=log, ctx=None, engine=None, origi
     keep = keeps_reasoning(url, key)
     if keep is None:
         keep = bool(reasoning)       # vLLM: судим по тому, включён ли парсер рассуждений
-    written, unhidden, v2_synced = [], [], []
-    for path in paths:
-        cfg = {}
-        if os.path.isfile(path):
-            cfg = _read_config(path, logf)
-            _backup_config(path, logf)
-            if not cfg and os.path.getsize(path) > 0:
-                # не разобрали — перепишем с нуля; ваш вариант остаётся в копии с датой
-                import shutil
-                broken = f"{path}.broken-{time.strftime('%Y%m%d-%H%M%S')}"
-                try:
-                    shutil.copy2(path, broken)
-                    logf(f"прежний {os.path.basename(path)} сохранён как {broken}")
-                except OSError:
-                    pass
-        else:
-            logf(f"конфига OpenCode не было — создаю {path}")
-            parent = os.path.dirname(path)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-        # "provider": null и подобное допустимо в JSON, но setdefault его не заменит
-        if not isinstance(cfg.get("provider"), dict):
-            cfg["provider"] = {}
-        if not isinstance(cfg["provider"].get(OPENCODE_PROVIDER), dict):
-            cfg["provider"][OPENCODE_PROVIDER] = {}
-        prov = cfg["provider"][OPENCODE_PROVIDER]
-        prov.setdefault("npm", OPENCODE_NPM)
-        if title:
-            # origin — где крутится модель: на сервере Clore или на этом ПК
-            prov["name"] = f"{title} ({origin})"
-        opts = prov.setdefault("options", {})
-        opts["baseURL"] = url
-        opts["apiKey"] = key
-        # долгий промпт — не повод рвать запрос (см. OPENCODE_TIMEOUT_MS)
-        opts["headerTimeout"] = timeout_ms
-        opts["chunkTimeout"] = timeout_ms
-        prov.pop("disabled", None)      # мог остаться от прошлой правки руками
-        # Без секции models OpenCode не показывает провайдера вообще: baseURL и ключ он
-        # принимает, но список моделей не запрашивает — их надо перечислить явно.
-        # Идентификатор здесь тот же, под которым модель отдаёт сам движок.
-        # limit обязателен: без context и output кастомный провайдер падает на валидации.
-        prov["models"] = {
-            MODEL_NAME: {
-                "name": title or MODEL_NAME,
-                "limit": {"context": ctx, "output": max(4096, ctx // 4)},
-                "tool_call": True,
-            }
-        }
-        if effort:
-            prov["models"][MODEL_NAME]["variants"] = _opencode_variants(effort)
-        if keep:
-            # прошлые рассуждения — обратно модели, полем, которое читает её шаблон
-            prov["models"][MODEL_NAME]["interleaved"] = {"field": REASONING_FIELD}
-        # мало прописать провайдера — надо ещё снять то, что его прячет
-        for msg in _unhide_provider(cfg):
-            if msg not in unhidden:
-                unhidden.append(msg)
-        if _sync_v2_provider(cfg, url, key, title, ctx, effort, timeout_ms=timeout_ms, keep=keep):
-            v2_synced.append(path)
-        try:
-            # конфиг-ссылку (stow, chezmoi) правим по ссылке, а не заменяем обычным файлом
-            _write_json_atomic(os.path.realpath(path), cfg)
-        except OSError as e:
-            logf(f"не смог записать {path}: {e}")
+    # Чьи серверы уже не работают. Опрос — до замка: молчащий адрес держит его секундами.
+    # Молчит, но заказ открыт или нам не знаком — не трогаем: сеть могла моргнуть, а сервер
+    # мог арендовать второй экземпляр программы со своим журналом (UNCENSORED_HISTORY)
+    rented, closed = _order_urls()
+    dead, silent = {""}, []
+    for p, e in _opencode_known(paths).items():
+        if (e["local"] or e["url"] in ("", url) or e["url"] in rented
+                or api_alive(e["url"], e["key"], timeout=5)):
             continue
-        written.append(path)
+        if e["url"] in closed:
+            dead.add(e["url"])
+        else:
+            silent.append(f"{e['title'] or p} ({p}, {e['url']})")
+    written, unhidden, v2_synced = [], [], []
+    with _opencode_guard():
+        ours = _opencode_known(paths)
+        # тот же адрес, но другая модель — прежний заказ на этом хосте, его уже нет
+        drop = [pid for pid, e in ours.items() if not e["local"] and (
+            e["url"] in dead or (e["url"] == url and title and e["title"]
+                                 and e["title"] != title))]
+        gone = [ours.pop(pid)["title"] or pid for pid in drop]
+        pid = _opencode_pick_id(ours, url, title, is_local)
+        if not title and pid in ours and ours[pid]["url"] == url:
+            title = ours[pid]["title"]      # сервер не назвал модель, но мы её уже знаем
+        # origin — где крутится модель: на сервере Clore или на этом ПК
+        name = f"{title} ({origin})" if title else None
+        if name and any(p != pid and e["title"] == title and not e["local"] for p, e in ours.items()):
+            # та же модель на втором сервере: без адреса две строки в списке не различить
+            name = f"{title} ({url.split('//')[-1].split('/')[0]}, {origin})"
+        for path in paths:
+            cfg = {}
+            if os.path.isfile(path):
+                cfg = _read_config(path, logf)
+                _backup_config(path, logf)
+                if not cfg and os.path.getsize(path) > 0:
+                    # не разобрали — перепишем с нуля; ваш вариант остаётся в копии с датой
+                    import shutil
+                    broken = f"{path}.broken-{time.strftime('%Y%m%d-%H%M%S')}"
+                    try:
+                        shutil.copy2(path, broken)
+                        logf(f"прежний {os.path.basename(path)} сохранён как {broken}")
+                    except OSError:
+                        pass
+            else:
+                logf(f"конфига OpenCode не было — создаю {path}")
+                parent = os.path.dirname(path)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+            on_v2 = bool(_opencode_ours({"providers": cfg.get("providers")}))
+            _opencode_drop(cfg, drop)
+            # "provider": null и подобное допустимо в JSON, но setdefault его не заменит
+            if not isinstance(cfg.get("provider"), dict):
+                cfg["provider"] = {}
+            if not isinstance(cfg["provider"].get(pid), dict):
+                cfg["provider"][pid] = {}
+            prov = cfg["provider"][pid]
+            prov.setdefault("npm", OPENCODE_NPM)
+            if name:
+                prov["name"] = name
+            opts = prov.setdefault("options", {})
+            opts["baseURL"] = url
+            opts["apiKey"] = key
+            # долгий промпт — не повод рвать запрос (см. OPENCODE_TIMEOUT_MS)
+            opts["headerTimeout"] = timeout_ms
+            opts["chunkTimeout"] = timeout_ms
+            prov.pop("disabled", None)      # мог остаться от прошлой правки руками
+            # Без секции models OpenCode не показывает провайдера вообще: baseURL и ключ он
+            # принимает, но список моделей не запрашивает — их надо перечислить явно.
+            # Идентификатор здесь тот же, под которым модель отдаёт сам движок.
+            # limit обязателен: без context и output кастомный провайдер падает на валидации.
+            prov["models"] = {
+                MODEL_NAME: {
+                    "name": title or MODEL_NAME,
+                    "limit": {"context": ctx, "output": max(4096, ctx // 4)},
+                    "tool_call": True,
+                }
+            }
+            if effort:
+                prov["models"][MODEL_NAME]["variants"] = _opencode_variants(effort)
+            if keep:
+                # прошлые рассуждения — обратно модели, полем, которое читает её шаблон
+                prov["models"][MODEL_NAME]["interleaved"] = {"field": REASONING_FIELD}
+            # мало прописать провайдера — надо ещё снять то, что его прячет
+            for msg in _unhide_provider(cfg, pid):
+                if msg not in unhidden:
+                    unhidden.append(msg)
+            # модель по умолчанию смотрела на снятый сервер — без замены OpenCode её не найдёт
+            for k in ("model", "small_model"):
+                old, _, m = (cfg[k] if isinstance(cfg.get(k), str) else "").partition("/")
+                if (m == MODEL_NAME and old != pid and old not in ours
+                        and (old + "-").startswith(OPENCODE_PROVIDER + "-")):
+                    cfg[k] = f"{pid}/{MODEL_NAME}"
+            if on_v2:
+                _sync_v2_provider(cfg, pid, name, url, key, title, ctx, effort,
+                                  timeout_ms=timeout_ms, keep=keep)
+                v2_synced.append(path)
+            try:
+                # конфиг-ссылку (stow, chezmoi) правим по ссылке, а не заменяем обычным файлом
+                _write_json_atomic(os.path.realpath(path), cfg)
+            except OSError as e:
+                logf(f"не смог записать {path}: {e}")
+                continue
+            written.append(path)
     if not written:
         logf("⚠️ ни один конфиг OpenCode не удалось обновить — пропишите провайдера вручную")
         return False
     OPENCODE_CFG_USED[:] = written
-    logf(f"OpenCode переключён — его основной конфиг: {written[0]}")
+    logf(f"модель добавлена в OpenCode — его основной конфиг: {written[0]}")
     if len(written) > 1:
         logf("заодно обновлены другие найденные копии: " + ", ".join(written[1:]))
     for msg in unhidden:
@@ -2878,8 +3162,15 @@ def update_opencode(url, key, title=None, logf=log, ctx=None, engine=None, origi
              + " — в OpenCode оставлены только они")
     if v2_synced:
         logf("конфиг на схеме v2 — секция providers обновлена тоже: " + ", ".join(v2_synced))
-    logf(f"перезапустите OpenCode: провайдер «{OPENCODE_PROVIDER}», "
-         f"модель «{OPENCODE_PROVIDER}/{MODEL_NAME}»")
+    if gone:
+        logf("из списка моделей OpenCode убраны снятые серверы: " + ", ".join(gone))
+    rest = [e["title"] or p for p, e in ours.items() if p != pid]
+    if rest:
+        logf("в OpenCode остаются и другие модели: " + ", ".join(rest))
+    if silent:
+        logf("не отвечают, но оставлены в списке (сервера нет в журнале аренд; если он отменён — "
+             "удалите запись из конфига): " + ", ".join(silent))
+    logf(f"перезапустите OpenCode и выберите модель «{name or pid}» ({pid}/{MODEL_NAME})")
     return True
 
 
@@ -2902,29 +3193,34 @@ def _orders_on(clore, sid, tries=3):
     return []
 
 
-def cancel_pending(clore, logf=log, **kw):
+def cancel_pending(env, logf=log, only=None, **kw):
     """
-    Заказ, который создавался в момент обрыва: номера нет, есть только сервер
-    (PENDING_SERVER). Сервер на Clore сдаётся целиком, так что активный заказ на нём — наш.
+    Заказы, которые создавались в момент обрыва: номера нет, есть только сервер
+    (PENDING_SERVER, «сервер@площадка»). Сервер сдаётся целиком, так что активный заказ на нём —
+    наш. only — одна запись: у идущего рядом деплоя заказ в эту секунду создаётся, его не трогаем.
     Возвращает True, когда после вызова там точно ничего не оплачивается.
     """
-    sid = (load_env().get("PENDING_SERVER") or "").strip()
-    if not sid:
-        return True
-    try:
-        mine = _orders_on(clore, sid)
-    except CloreError as e:
-        logf(f"⛔ не смог проверить, остался ли заказ на сервере {sid}: {e}")
-        return False
     ok = True
-    for o in mine:
-        if cancel_order_safe(clore, o["id"], None, logf, **kw) is None:
-            logf(f"заказ {o['id']} на сервере {sid} (создавался в момент остановки) отменён")
-        else:
+    for item in ([only] if only else env_list(load_env(), "PENDING_SERVER")):
+        sid, _, prov = item.partition("@")
+        try:
+            clore = client(env, provider=prov or None)
+            mine = _orders_on(clore, sid)
+        except (CloreError, SystemExit) as e:
+            logf(f"⛔ не смог проверить, остался ли заказ на сервере {sid}: {e}")
             ok = False
-            logf(f"⛔ заказ {o['id']} на сервере {sid} отменить не удалось — он оплачивается")
-    if ok:
-        save_env_keys({"PENDING_SERVER": ""})
+            continue
+        left = False
+        for o in mine:
+            if cancel_order_safe(clore, o["id"], None, logf, **kw) is None:
+                logf(f"заказ {o['id']} на сервере {sid} (создавался в момент остановки) отменён")
+            else:
+                left = True
+                logf(f"⛔ заказ {o['id']} на сервере {sid} отменить не удалось — он оплачивается")
+        if left:
+            ok = False
+        else:
+            env_list_edit("PENDING_SERVER", drop=[item])
     return ok
 
 
@@ -2936,49 +3232,76 @@ def prev_state(env):
     """
     prev = {k: env.get(k) or "" for k in ("ORDER", "SERVER", "API_URL", "SSH")}
     if prev["ORDER"]:
-        prev.update({k: env[k] for k in ("MODEL_REPO", "MODEL_NAME", "ENGINE", "CTX", "SSH_PASSWORD")
+        prev.update({k: env[k] for k in ("MODEL_REPO", "MODEL_NAME", "ENGINE", "CTX", "SSH_PASSWORD", "PROVIDER")
                      if env.get(k)})
     return prev
 
 
-def restore_prev(prev, **extra):
-    """Вернуть в .env прежний заказ — если его не отменили, пока ставился новый."""
+def back_to(prev):
+    """Что записать в .env вместо нового заказа: прежний — если его за это время не отменили."""
     o = history.orders().get(str(prev.get("ORDER") or ""))
     if o and not history.is_open(o):
-        prev = {"ORDER": "", "SERVER": "", "API_URL": "", "SSH": ""}
-    save_env_keys({**prev, **extra})
+        return {"ORDER": "", "SERVER": "", "API_URL": "", "SSH": ""}
+    return prev
 
 
-def _check_leftovers(clore, env, force, logf=log):
+def order_provider(env, order_id):
+    """Площадка заказа — по журналу аренд, иначе та, что в .env."""
+    p = (history.orders().get(str(order_id)) or {}).get("provider")
+    return p if p in PROVIDERS else provider_of(env)
+
+
+def _check_leftovers(env, force, others=False, logf=log):
     """
     В .env могли остаться заказы прошлого деплоя: прерванного Ctrl+C, упавшего, с
     зависшим движком. Раньше новый деплой молча арендовал ещё один сервер и стирал номер
     старого — тот оплачивался дальше, а найти его было уже нечем. Теперь: заказ ещё
     активен — останавливаемся и говорим об этом; уже погашен — чистим ссылку.
+    Заказы деплоев, которые идут прямо сейчас, — не забытые: их ведут. others — рядом работает
+    деплой из другого окна, и про его заказы отсюда не узнать.
     """
-    race = [int(x) for x in (env.get("RACE_ORDERS") or "").split(",") if x.strip().isdigit()]
-    pending = (env.get("PENDING_SERVER") or "").strip()
-    cur = (env.get("ORDER") or "").strip()
-    if not (race or pending or (cur and not force)):
-        return
-    active = _active_orders(clore)
-    ids = {int(o.get("id", -1)) for o in active}
-    alive = [r for r in race if r in ids]
-    if alive:
-        raise SystemExit(f"от прошлой параллельной установки остались активные заказы "
-                         f"({', '.join(map(str, alive))}) — они оплачиваются. Отмените их: "
-                         f"python stop.py или вкладка «Заказы»")
-    if race:
-        save_env_keys({"RACE_ORDERS": ""})
-    if pending:
-        mine = [o for o in active if str(o.get("si")) == pending] or _orders_on(clore, pending)
-        if mine:
-            raise SystemExit(f"на сервере {pending} остался заказ {mine[0].get('id')} от "
+    active = {}
+
+    def on(prov):
+        if prov not in active:
+            active[prov] = (_active_orders(client(env, provider=prov))
+                            if prov in PROVIDERS and provider_key(env, prov) else None)
+        return active[prov]
+
+    mine = live_orders()
+    race = [x for x in env_list(env, "RACE_ORDERS") if x.isdigit() and int(x) not in mine]
+    if race and not (others and force):
+        alive, dead = [], []
+        for x in race:
+            rows = on(order_provider(env, x))
+            if rows is not None:
+                (alive if any(str(o.get("id")) == x for o in rows) else dead).append(x)
+        if alive:
+            raise SystemExit(f"от прошлого деплоя остались активные заказы ({', '.join(alive)}) — "
+                             f"они оплачиваются. Отмените их: python stop.py или вкладка «Заказы»")
+        if dead:
+            env_list_edit("RACE_ORDERS", drop=dead)
+    for item in env_list(env, "PENDING_SERVER"):
+        sid, _, prov = item.partition("@")
+        if (sid.isdigit() and int(sid) in live_servers()) or (others and force):
+            continue
+        prov = prov or provider_of(env)
+        rows = on(prov)
+        if rows is None:
+            continue
+        found = ([o for o in rows if str(o.get("si")) == sid]
+                 or _orders_on(client(env, provider=prov), sid))
+        if found:
+            raise SystemExit(f"на сервере {sid} остался заказ {found[0].get('id')} от "
                              f"прерванного деплоя — он оплачивается. Отмените его: "
                              f"python stop.py или вкладка «Заказы»")
-        save_env_keys({"PENDING_SERVER": ""})
+        env_list_edit("PENDING_SERVER", drop=[item])
+    cur = (env.get("ORDER") or "").strip()
     if cur and not force:
-        if cur.isdigit() and int(cur) in ids:
+        rows = on(provider_of(env))
+        if rows is None:
+            return
+        if any(str(o.get("id")) == cur for o in rows):
             raise SystemExit(f"заказ {cur} ещё активен и оплачивается, но модель на нём не "
                              f"отвечает. Отмените его («Отменить заказ» или python stop.py) "
                              f"либо запустите с галочкой «арендовать ещё один сервер» (--force)")
@@ -2993,9 +3316,22 @@ def _check_leftovers(clore, env, force, logf=log):
 DEPLOY_PULSE = ENV_PATH + ".deploying"
 
 
+_PULSES = [0]            # сколько деплоев идёт в этом процессе
+
+
+def other_deploys():
+    """Идёт ли деплой в другом процессе (второе окно, deploy.bat): у него свежий пульс."""
+    try:
+        return not _PULSES[0] and time.time() - os.path.getmtime(DEPLOY_PULSE) < 90
+    except OSError:
+        return False
+
+
 @contextlib.contextmanager
 def deploy_pulse():
     done = threading.Event()
+    with _LIVE_LOCK:
+        _PULSES[0] += 1
 
     def touch():
         try:
@@ -3014,18 +3350,27 @@ def deploy_pulse():
         yield
     finally:
         done.set()
-        try:
-            os.remove(DEPLOY_PULSE)
-        except OSError:
-            pass
+        with _LIVE_LOCK:
+            _PULSES[0] -= 1
+            last = not _PULSES[0]
+        if last:                 # рядом идёт ещё один — пульс нужен ему
+            try:
+                os.remove(DEPLOY_PULSE)
+            except OSError:
+                pass
 
 
 def deploy(cfg, env=None, logf=log):
     """Главный сценарий (_deploy) — с пульсом для сторожа простоя."""
     if cfg.get("dry_run"):
         return _deploy(cfg, env, logf)
+    cfg = {**cfg, "others": other_deploys()}
+    track = Tracker(provider_of(env or load_env(), cfg.get("provider")), cfg.get("job") or object())
     with deploy_pulse():
-        return _deploy(cfg, env, logf)
+        try:
+            return _deploy({**cfg, "track": track}, env, logf)
+        finally:
+            track.close()
 
 
 def _deploy(cfg, env=None, logf=log):
@@ -3058,27 +3403,12 @@ def _deploy(cfg, env=None, logf=log):
             return {"status": "already-running", "api_url": env["API_URL"], "order": env["ORDER"]}
     if not cfg.get("dry_run"):
         check_stop(stop)
-        tracked = any(env.get(k) for k in ("ORDER", "RACE_ORDERS", "PENDING_SERVER"))
-        if prev_provider == provider:
-            prev = clore
-        elif tracked and provider_key(env, prev_provider):
-            prev = client(env, stop, prev_provider)
-        else:
-            prev = None      # прежней площадке проверять нечего (или её ключа уже нет)
-        if prev is not None:
-            patient(lambda: _check_leftovers(prev, env, bool(cfg.get("force")), logf), prev, logf, stop)
-        fresh = load_env()       # проверка могла убрать из .env ссылки на погашенные заказы
-        env = {**env, **{k: fresh.get(k, "") for k in
-                         ("ORDER", "SERVER", "API_URL", "SSH", "RACE_ORDERS", "PENDING_SERVER")}}
-        if prev_provider != provider:
-            # В .env один «текущий заказ», и его номер имеет смысл только на своей
-            # площадке. Прежний (если он ещё работает) не трогаем — он остаётся
-            # во вкладке «Заказы» своей площадки, — а .env переключаем на новую
-            if env.get("ORDER"):
-                logf(f"заказ {env['ORDER']} на площадке {PROVIDERS[prev_provider]['title']} "
-                     f"продолжает работать — он виден во вкладке «Заказы» этой площадки")
-            save_env_keys({"PROVIDER": provider, "ORDER": "", "SERVER": "", "API_URL": "", "SSH": ""})
-            env = {**env, "PROVIDER": provider, "ORDER": "", "SERVER": "", "API_URL": "", "SSH": ""}
+        patient(lambda: _check_leftovers(env, bool(cfg.get("force")), cfg.get("others"), logf),
+                clore, logf, stop)
+    if prev_provider != provider:
+        # «Текущий заказ» в .env остаётся прежним, пока новая модель не ответит, — вместе со
+        # своей площадкой. Здесь переключаем её только для этого деплоя
+        env = {**env, "PROVIDER": provider, "ORDER": "", "SERVER": "", "API_URL": "", "SSH": ""}
 
     ref = cfg.get("model") or env.get("MODEL_REPO")
     if not ref:
@@ -3219,7 +3549,7 @@ def _deploy(cfg, env=None, logf=log):
         forced_currency, cfg.get("gpu_filter"), order_type,
         min_net=min_net, download_gib=info["weights_gib"],
         engine=info["engine"], quant=info.get("precision"),
-        allow_old_gpu=bool(cfg.get("allow_old_gpu")),
+        allow_old_gpu=bool(cfg.get("allow_old_gpu")), allow_slow_region=bool(cfg.get("slow_region")),
         balance_usd=bal_usd or None, spread=bool(cfg.get("spread")),
         need_ram=need_ram, cpu_moe=cpu_moe,
         read_gpu_gib=read_gpu, read_ram_gib=read_ram,
@@ -3247,7 +3577,7 @@ def _deploy(cfg, env=None, logf=log):
             # квант, медленная сеть, чёрный список) — ищем такие отдельно, без ограничений
             # (в том числе без чёрного списка и порога надёжности: раньше такой сервер
             # «не находился», и деплой врал, что его успели занять)
-            by_hand = {"blacklist": (), "min_reliability": 0}
+            by_hand = {"blacklist": (), "min_reliability": 0, "allow_slow_region": True}
             wide = find_offers(clore, 0, 0, None, forced_currency, None, order_type,
                                min_net=0, download_gib=info["weights_gib"], limit=10_000,
                                engine=info["engine"], quant=info.get("precision"),
@@ -3283,6 +3613,17 @@ def _deploy(cfg, env=None, logf=log):
         for o in offers:
             if not o.get("gpu_ok"):
                 logf(f"⚠️ сервер {o['id']} выбран вручную, но {o['gpu_note']}")
+        far = [str(o["id"]) for o in offers if o.get("slow_region")]
+        if far:
+            logf(f"⚠️ серверы в Китае: {', '.join(far)}. Hugging Face оттуда обычно качается в разы "
+                 f"медленнее заявленного — установка может не дождаться конца")
+        sites = {}
+        for o in offers:
+            sites.setdefault(o.get("site"), []).append(str(o["id"]))
+        for ids in sites.values():
+            if cfg.get("race") and len(ids) > 1:
+                logf(f"⚠️ серверы {', '.join(ids)} — на одном адресе и делят один канал: в гонке они "
+                     f"тормозят друг друга, хватило бы одного")
         cap = cfg.get("max_price_usd")
         if cap:
             # сервер мог подорожать с тех пор, как его поставили в очередь: потолок — это потолок
@@ -3316,6 +3657,10 @@ def _deploy(cfg, env=None, logf=log):
 
     # Выбранные руками серверы пробуем все: это и есть очередь, которую задал пользователь.
     # Автоподбору хватает пяти лучших — дальше по списку цена растёт быстрее, чем шансы.
+    if not picked:
+        # машины за одним адресом делят канал — автоподбору хватит одной с каждого
+        seen_sites = set()
+        offers = [o for o in offers if not (o.get("site") in seen_sites or seen_sites.add(o.get("site")))]
     candidates = offers if picked else offers[:TRY_OFFERS]
     if picked and len(candidates) > 1:
         logf(f"очередь аренды из {len(candidates)} серверов — пробую по порядку, "
@@ -3353,7 +3698,8 @@ def _deploy(cfg, env=None, logf=log):
     ssh_password = cfg.get("ssh_password") or secrets.token_hex(16)
     if not re.fullmatch(r"[A-Za-z0-9_.:@=+-]{8,64}", ssh_password, re.ASCII):
         raise SystemExit("SSH-пароль: от 8 до 64 символов, только латинские буквы, цифры и _ . : @ = + -")
-    if not cfg.get("dry_run"):
+    if not cfg.get("dry_run") and not load_env().get("ORDER"):
+        # рядом с работающим сервером лежит его пароль: новый запишет finish()
         save_env_keys({"SSH_PASSWORD": ssh_password})
     # entrypoint Clore читает пароль из переменной SSH_PASSWORD, поля заказа ему мало
     order_env["SSH_PASSWORD"] = ssh_password
@@ -3513,6 +3859,7 @@ def _deploy(cfg, env=None, logf=log):
                 lg(f"список заказов не прочитался ({e}) — жду и повторяю")
         if before is None:
             before = set()
+        before |= live_orders()        # заказ соседнего деплоя — не наш
         http500 = False
         for attempt in range(4):
             # Clore на паузе (лимит частоты или сбой связи) — ждём её, а не пропускаем
@@ -3647,13 +3994,35 @@ def _deploy(cfg, env=None, logf=log):
         # Фиксированных 90 минут не хватает большим моделям: 150+ ГиБ по реальному каналу
         # качаются полтора часа, и деплой падал по таймауту, уже почти доехав.
         api_timeout = max(API_TIMEOUT, int(offer.get("download_hours", 0) * 3600 * 2.5) + 30 * 60)
+        # Сколько скачалось и за какое время — в журнал по адресу хоста: в следующий раз подбор
+        # будет знать настоящую скорость, а не заявленную
+        dl, full = [], (info.get("weights_gib") or 0) * GIB_BYTES
+
+        def seen(d):
+            if d.get("stage") == "download" and d.get("bytes") is not None:
+                if dl and d["bytes"] < dl[-1][1]:
+                    dl.clear()                       # скачивание началось заново
+                if not full or d["bytes"] < full * 0.95:
+                    dl.append((time.time(), d["bytes"]))
+            if report:
+                report(d)
+
+        def note_speed():
+            if len(dl) > 1 and dl[-1][0] - dl[0][0] >= 90 and offer.get("site"):
+                mbps = (dl[-1][1] - dl[0][1]) * 8 / (dl[-1][0] - dl[0][0]) / 1e6
+                history.record("net", site=offer["site"], mbps=round(mbps, 1), server=offer["id"],
+                               claimed=round(offer.get("net_down") or 0), location=offer.get("location") or None)
+
         # Сравниваем именно с «ready»: wait_api возвращает непустую строку и при отказе.
         fail_box = []
-        outcome = wait_api(api_url, api_key, lg, timeout=api_timeout,
-                           ssh_host=host, ssh_port=ssh_port,
-                           total_gib=info.get("weights_gib"),
-                           status_port=acc["ports"].get(STATUS_PORT), stop=stp, report=report,
-                           net_mbps=net_est_of(offer), fail_box=fail_box)
+        try:
+            outcome = wait_api(api_url, api_key, lg, timeout=api_timeout,
+                               ssh_host=host, ssh_port=ssh_port,
+                               total_gib=info.get("weights_gib"),
+                               status_port=acc["ports"].get(STATUS_PORT), stop=stp, report=seen,
+                               net_mbps=net_est_of(offer), fail_box=fail_box)
+        finally:
+            note_speed()
         if outcome == "ready":
             sp = acc["ports"].get(STATUS_PORT)
             st_url = f"http://{host}:{sp}/" if sp else None
@@ -3766,20 +4135,31 @@ def _deploy(cfg, env=None, logf=log):
 
     def finish(offer, p, oid, api_url, ssh, status_url=None):
         """Модель поднялась: замер скорости, OpenCode, итог в лог и Telegram."""
-        sid, usd, amount, currency = offer["id"], p["usd"], p["amount"], p["currency"]
+        sid = offer["id"]
         # Номер и «поднялся» — первым делом, до замеров. Раньше запись шла последней: окно,
         # закрытое во время замеров, или нечитаемый конфиг OpenCode оставляли рабочий сервер
         # без неё, и сторож через 3 часа отменял его как «так и не поднялся»
-        save_env_keys({"ORDER": str(oid), "SERVER": str(sid), "API_URL": api_url, "SSH": ssh})
+        before = prev_state(load_env())
+        track.drop(oid, ORDER=str(oid), SERVER=str(sid), API_URL=api_url, SSH=ssh, PROVIDER=provider,
+                   MODEL_REPO=info["repo_id"], MODEL_NAME=MODEL_NAME, ENGINE=info["engine"],
+                   CTX=str(p["fit_ctx"]), SSH_PASSWORD=ssh_password)
+        try:
+            return _finish(offer, p, oid, api_url, ssh, status_url)
+        except DeployStopped:
+            track.back(oid, **back_to(before))     # вызывающий отменит заказ и снимет его с учёта
+            raise
+
+    def _finish(offer, p, oid, api_url, ssh, status_url):
+        """Замеры, OpenCode и итог — модель уже отвечает и записана как текущая."""
+        sid, usd, amount, currency = offer["id"], p["usd"], p["amount"], p["currency"]
         history.record("ready", order=oid, server=sid, api_url=api_url)
         # контекст мог подобрать сам движок — в .env и OpenCode пишем фактический
         real_ctx = order_model("", {}, api_url, api_key).get("ctx") or 0
         if real_ctx and real_ctx != p["fit_ctx"]:
             logf(f"контекст на сервере: {real_ctx}")
             p = {**p, "fit_ctx": real_ctx}
-        save_env_keys({"ORDER": str(oid), "SERVER": str(sid), "API_URL": api_url, "SSH": ssh,
-                       "MODEL_REPO": info["repo_id"], "MODEL_NAME": MODEL_NAME,
-                       "CTX": str(p["fit_ctx"]), "ENGINE": info["engine"]})
+            if str(load_env().get("ORDER") or "") == str(oid):   # соседний деплой не успел раньше
+                save_env_keys({"CTX": str(p["fit_ctx"])})
         # «Стоп» во время замеров — тоже остановка этого деплоя: вызывающий отменит заказ
         check_stop(stop)
         speed = bench(api_url, api_key)
@@ -3856,7 +4236,7 @@ def _deploy(cfg, env=None, logf=log):
                 f"(списание {amount:g} {currency})",
                 f"SSH: {ssh}", f"Баланс: ≈${bal:.2f} (~{hours})"]
         if opencode_ok:
-            msg.append("OpenCode переключён (" + ", ".join(OPENCODE_CFG_USED)
+            msg.append("Модель добавлена в OpenCode (" + ", ".join(OPENCODE_CFG_USED)
                        + ") — перезапустите его.")
         # итог нужен в логе, а не только в Telegram: бот настроен далеко не у всех
         for line in msg:
@@ -3866,28 +4246,12 @@ def _deploy(cfg, env=None, logf=log):
                 "model": info, "speed": speed, "price_usd": usd, "pay_amount": amount,
                 "currency": currency, "balance_usd": round(bal, 2), "offer": offer}
 
+    track = cfg["track"] if cfg.get("track") else Tracker(provider, cfg.get("job"))
     if race:
         return _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env,
-                            info, stop, logf, none_fits)
+                            info, stop, logf, none_fits, track)
 
     # ── по очереди: не поднялся первый — берём следующий ──
-    # Что лежало в .env до нас. С «арендовать ещё один» там номер работающего сервера:
-    # если наша попытка не удалась, возвращаем его на место, а не стираем.
-    prev = prev_state(env)
-
-    def track_seq(oid, sid):
-        if oid:
-            save_env_keys({"ORDER": str(oid), "SERVER": str(sid), "PENDING_SERVER": ""})
-        else:
-            save_env_keys({"PENDING_SERVER": str(sid) if sid else ""})
-
-    def release():
-        restore_prev(prev, PENDING_SERVER="")
-
-    def access_seq(api_url, ssh):
-        save_env_keys({"API_URL": api_url, "SSH": ssh, "MODEL_REPO": info["repo_id"],
-                       "MODEL_NAME": MODEL_NAME, "ENGINE": info["engine"]})
-
     tried = setup_fails = 0
     for offer in candidates:
         check_stop(stop)
@@ -3900,7 +4264,7 @@ def _deploy(cfg, env=None, logf=log):
             continue
         oid = None
         try:
-            oid = rent(offer, p, logf, track_seq)
+            oid = rent(offer, p, logf, track)
             if not oid:
                 continue
             check_stop(stop)
@@ -3908,7 +4272,7 @@ def _deploy(cfg, env=None, logf=log):
                     f"({offer['vram_gb']} GiB VRAM), ${p['usd']:.3f}/ч (списание {p['amount']:g} "
                     f"{p['currency']}).\nСтавлю {info['engine']} и качаю {info['repo_id']} "
                     f"({info['weights_gib']} GiB).")
-            res = bring_up(offer, p, oid, logf, stop, on_access=access_seq)
+            res = bring_up(offer, p, oid, logf, stop)
             if res["status"] == "ready":
                 return finish(offer, p, oid, res["api_url"], res["ssh"], res.get("status_url"))
         except DeployStopped:
@@ -3919,11 +4283,13 @@ def _deploy(cfg, env=None, logf=log):
             if oid:
                 logf(f"деплой остановлен — отменяю заказ {oid}")
                 if cancel_order_safe(clore, oid, None, logf) is None:
-                    release()
+                    track.drop(oid)
                     logf(f"заказ {oid} отменён")
                 else:
                     logf(f"⛔ заказ {oid} отменить не удалось — он оплачивается. Отмените его "
                          f"на вкладке «Заказы» или через stop.py")
+            elif track.pending:
+                cancel_pending(env, logf, only=track.pending)
             raise
         except KeyboardInterrupt:
             if oid:
@@ -3933,21 +4299,19 @@ def _deploy(cfg, env=None, logf=log):
                 logf(f"⚠️ прервано во время аренды сервера {sid}: заказ мог успеть создаться. "
                      f"Запустите python stop.py — он проверит и отменит")
             raise
-        # Заказ могли отменить снаружи (stop.py из соседнего окна): тогда «сервер не
-        # поднялся» — это не сбой, и арендовать следующий нельзя. Но номер в .env мог и
-        # просто смениться (в UI нажали «Использовать» на другом заказе) — тогда наш ещё
-        # оплачивается, поэтому отменяем его в любом случае: для уже снятого это не ошибка
-        if str(load_env().get("ORDER") or "") != str(oid):
+        # Заказ могли отменить снаружи (stop.py, вкладка «Заказы»): тогда «сервер не поднялся» —
+        # это не сбой, и арендовать следующий нельзя
+        if not track.has(oid):
             err = cancel_order_safe(clore, oid, None, logf)
-            raise SystemExit(f"заказ {oid} больше не текущий — очередь серверов дальше не идёт"
-                             + (f". ⛔ Отменить его не удалось, он оплачивается: {err}" if err else ""))
+            raise SystemExit(f"заказ {oid} отменён извне — очередь серверов дальше не идёт"
+                             + (f". ⛔ Он ещё оплачивается: {err}" if err else ""))
         logf(f"⛔ сервер {sid}: {res['why']} — отменяю заказ {oid}")
         history.record("fail", order=oid, server=sid, reason=res.get("reason"), why=res.get("why"))
         if res.get("blacklist"):
             blacklist_add(sid, res["why"])
         # отмена не прошла — дальше нельзя: второй сервер оплачивался бы вместе с первым
         cancel_or_halt(clore, env, oid, res["reason"] if res.get("blacklist") else None, logf)
-        release()
+        track.drop(oid)
         if res.get("access_denied"):
             for line in hf_access_help(info["repo_id"], "terms", info.get("gated_mode")):
                 logf(line)
@@ -3989,39 +4353,15 @@ RACE_CULL_AFTER = 3 * 60        # столько сервер должен пр�
 
 
 def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, info, stop, logf,
-                 none_fits=lambda n: None):
+                 none_fits=lambda n: None, track=None):
     """
     Параллельная установка: арендуем все выбранные серверы сразу, побеждает тот, где модель
     поднялась первой, остальные отменяем. Аренда считается по фактическому времени, поэтому проигравшие
     стоят минуты, а не часы. Номера всех заказов гонки лежат в .env (RACE_ORDERS), чтобы
     stop.py отменил их, даже если этот процесс упадёт.
     """
-    import threading
-    lock = threading.Lock()
-    tracked = set()
-    halted = threading.Event()      # заказы гонки отменили снаружи — новых не берём
+    track = track or Tracker(provider_of(env))
     total = (info.get("weights_gib") or 0) * GIB_BYTES
-
-    def save_tracked():
-        save_env_keys({"RACE_ORDERS": ",".join(str(o) for o in sorted(tracked))})
-
-    def track(oid, sid):
-        with lock:
-            if oid:
-                # stop.py мог отменить всё, пока этот заказ создавался: запись ниже вернула бы
-                # старые номера, и гонка продолжила бы арендовать
-                if tracked and not (load_env().get("RACE_ORDERS") or "").strip():
-                    halted.set()
-                tracked.add(int(oid))
-                save_env_keys({"RACE_ORDERS": ",".join(str(o) for o in sorted(tracked)),
-                               "PENDING_SERVER": ""})
-            else:
-                save_env_keys({"PENDING_SERVER": str(sid) if sid else ""})
-
-    def untrack(oid):
-        with lock:
-            tracked.discard(int(oid))
-            save_tracked()
 
     logf(f"параллельная установка на {len(candidates)} серверах: побеждает первый, где модель "
          f"поднимется, остальные отменяю. Платите только за фактическое время")
@@ -4032,7 +4372,7 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
         for offer in candidates:
             check_stop(stop)
             # stop.py из другого окна уже отменил всё, что успели взять: брать новые нельзя
-            if halted.is_set() or (tracked and not (load_env().get("RACE_ORDERS") or "").strip()):
+            if track.halted.is_set() or (track.orders and not track.alive()):
                 raise SystemExit("заказы параллельной установки отменены извне — новые серверы не арендую")
             sid = offer["id"]
             lg = (lambda s: (lambda m: logf(f"[{s}] {m}")))(sid)
@@ -4041,7 +4381,7 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
                 continue
             oid = rent(offer, p, lg, track)
             if oid:
-                if halted.is_set():
+                if track.halted.is_set():
                     raise SystemExit("заказы параллельной установки отменены извне — новые серверы не арендую")
                 racers[int(oid)] = {"offer": offer, "p": p, "sid": sid, "lg": lg, "res": None,
                                     "cull": False, "bytes": 0, "rate": None, "stage": None,
@@ -4087,11 +4427,20 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
         while True:
             if stop and stop():
                 raise DeployStopped("деплой остановлен вручную")
+            # отменённые по одному на вкладке «Заказы»: ждать их ответа незачем
+            here = set(env_list(load_env(), "RACE_ORDERS"))
+            for oid, r in racers.items():
+                if oid not in finished and oid in track.orders and str(oid) not in here and not r["cull"]:
+                    r["cull"] = True
+                    track.drop(oid)
+                    r["lg"](f"заказ {oid} отменён вручную — продолжаю без него")
             for oid, r in racers.items():
                 if oid in finished or r["res"] is None:
                     continue
                 finished.add(oid)
                 res = r["res"]
+                if r["cull"]:
+                    continue        # заказ уже отменён: даже если сервер успел ответить, он не победитель
                 if res["status"] == "ready" and winner is None:
                     winner = oid
                     done.set()
@@ -4099,7 +4448,7 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
                 elif res["status"] == "fail":
                     r["lg"](f"⛔ {res['why']} — отменяю заказ {oid}")
                     if drop(oid, r["sid"], res, r["lg"]) is None:
-                        untrack(oid)
+                        track.drop(oid)
                     if res.get("model_problem"):
                         broken += 1
                         r["lg"]("движок упал на скачанных весах — похоже, дело в модели; "
@@ -4164,7 +4513,7 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
                         if claim and r["rate"] * 8 / 1e6 < claim * SPEED_MIN_RATIO:
                             blacklist_add(r["sid"], "скачивание в разы медленнее заявленного")
                         if cancel_order_safe(clore, oid, None, r["lg"]) is None:
-                            untrack(oid)
+                            track.drop(oid)
             # сводка раз в две минуты: кто сколько скачал
             if time.time() - last_board > 120:
                 last_board = time.time()
@@ -4181,22 +4530,18 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
     finally:
         # всё, что не победило, — отменяем, что бы ни случилось выше. В том числе заказ,
         # который создавался в момент остановки и номера ещё не получил
-        cancel_pending(clore, logf)
-        for oid in sorted(tracked):
+        if track.pending:
+            cancel_pending(env, logf, only=track.pending)
+        for oid in sorted(track.orders):
             if oid == winner:
-                continue
+                continue                 # его запишет текущим finish(), до тех пор он в RACE_ORDERS
             r = racers.get(oid)
             lg = r["lg"] if r else logf
             if cancel_order_safe(clore, oid, None, lg) is None:
-                tracked.discard(oid)
+                track.drop(oid)
             else:
                 lg(f"⛔ заказ {oid} отменить не удалось — он оплачивается. Отмените его на "
                    f"вкладке «Заказы» или через stop.py")
-        # победитель уходит из RACE_ORDERS и сразу становится текущим — одной записью: иначе
-        # закрытое в этот миг окно оставляло оплачиваемый сервер без номера в .env
-        win = ({"ORDER": str(winner), "SERVER": str(racers[winner]["sid"])}
-               if winner is not None else {})
-        save_env_keys({"RACE_ORDERS": ",".join(str(o) for o in sorted(tracked - {winner})), **win})
         if winner is not None and len(racers) > 1:
             logf(f"остальные заказы гонки отменены: {len(racers) - 1}")
 
@@ -4213,7 +4558,7 @@ def _deploy_race(candidates, plan, rent, bring_up, drop, finish, clore, env, inf
         logf(f"деплой остановлен — отменяю заказ {winner}")
         err = cancel_order_safe(clore, winner, None, logf)
         if err is None:
-            restore_prev(prev_state(env))
+            track.drop(winner)
         else:
             logf(f"⛔ заказ {winner} отменить не удалось — он оплачивается: {err}")
         raise

@@ -65,12 +65,38 @@ def setting_keys():
     return {**SETTING_KEYS, **{p["key"]: True for p in deploy.PROVIDERS.values()}}
 
 
-# prev — заказ, который был текущим до запуска: он не относится к идущему деплою
-JOB = {"running": False, "log": [], "result": None, "error": None, "started": None, "title": None, "prev": ""}
+# Деплоев бывает несколько сразу: пока одна модель ставится, можно запустить вторую. У каждого
+# свой журнал, итог и своя кнопка «Стоп».
+JOBS = {}                            # номер -> задача
 JOB_LOCK = threading.Lock()
-# Поднимается, когда заказ идущего деплоя отменили из UI: поток деплоя видит флаг и
-# останавливается, а не арендует следующий сервер вместо «неподнявшегося».
-JOB_STOP = threading.Event()
+MAX_JOBS = 4                         # больше — уже скорее ошибка, чем намерение
+KEEP_JOBS = 8                        # сколько последних задач помним вместе с журналами
+
+
+def new_job(title="", race=False):
+    """Под JOB_LOCK. stop поднимается кнопкой «Стоп» или отменой заказа этого деплоя: поток
+    видит флаг и останавливается, а не арендует следующий сервер вместо «неподнявшегося»."""
+    jid = max(JOBS, default=0) + 1
+    JOBS[jid] = {"id": jid, "running": False, "log": [], "result": None, "error": None, "ended": None,
+                 "started": None, "title": title, "race": race, "stop": threading.Event()}
+    for old in [k for k in sorted(JOBS) if not JOBS[k]["running"] and k != jid][:-KEEP_JOBS + 1]:
+        del JOBS[old]
+    return JOBS[jid]
+
+
+def running_jobs():
+    with JOB_LOCK:
+        return [j for j in JOBS.values() if j["running"]]
+
+
+def pick_job(jid=None):
+    """Под JOB_LOCK. Задача по номеру; без номера — последняя идущая, иначе последняя."""
+    if jid and int(jid) in JOBS:
+        return JOBS[int(jid)]
+    live = [j for j in JOBS.values() if j["running"]]
+    return (live or list(JOBS.values()) or [None])[-1]
+
+
 IDLE_STOP = threading.Event()        # останавливает поток сторожа простоя при выходе
 
 # Имена, под которыми UI открывают законно. Запрос с любым другим Host — это чужая
@@ -81,48 +107,52 @@ OPEN_BIND = False     # слушаем все интерфейсы: имя хо�
 
 
 # ---------- фоновая задача деплоя ----------
-def job_log(msg):
+def job_log(msg, jid=None):
     line = f"{time.strftime('%H:%M:%S')} {msg}"
     with JOB_LOCK:
-        JOB["log"].append(line)
-        JOB["log"][:] = JOB["log"][-500:]
-    print(line, flush=True)
+        job = pick_job(jid) or new_job()
+        job["log"].append(line)
+        job["log"][:] = job["log"][-500:]
+        many = sum(j["running"] for j in JOBS.values()) > 1
+        tag = f"[{(job['title'] or '').split('/')[-1][:24]}] " if many and job["title"] else ""
+    print(tag + line, flush=True)
 
 
 def run_deploy(cfg):
     with JOB_LOCK:
-        if JOB["running"]:
-            raise RuntimeError("деплой уже идёт")
-        JOB.update(running=True, log=[], result=None, error=None,
-                   started=time.time(), title=cfg.get("model"))
-        JOB["race"] = bool(cfg.get("race"))
-        JOB["prev"] = str(deploy.load_env().get("ORDER") or "")
-        # под замком: иначе «Остановить», нажатое сразу после запуска, могло стереться
-        JOB_STOP.clear()
-    cfg = {**cfg, "stop": JOB_STOP.is_set}
+        if sum(j["running"] for j in JOBS.values()) >= MAX_JOBS:
+            raise RuntimeError(f"уже идут {MAX_JOBS} деплоя — дождитесь одного из них")
+        job = new_job(cfg.get("model"), bool(cfg.get("race")))
+        job.update(running=True, started=time.time())
+    jid = job["id"]
+    cfg = {**cfg, "stop": job["stop"].is_set, "job": jid}
+
+    def logf(msg):
+        job_log(msg, jid)
 
     def worker():
         try:
-            res = deploy.deploy(cfg, logf=job_log)
+            res = deploy.deploy(cfg, logf=logf)
             with JOB_LOCK:
-                JOB["result"] = res
-            job_log("задача завершена: " + str(res.get("status")))
+                job["result"] = res
+            logf("задача завершена: " + str(res.get("status")))
         except deploy.DeployStopped:
             # не ошибка: заказ отменил сам пользователь, и деплой послушно встал
             with JOB_LOCK:
-                JOB["result"] = {"status": "stopped"}
-            job_log("⏹ деплой остановлен. Очередь серверов дальше не идёт")
+                job["result"] = {"status": "stopped"}
+            logf("⏹ деплой остановлен. Очередь серверов дальше не идёт")
         except BaseException as e:  # noqa
             with JOB_LOCK:
-                JOB["error"] = str(e) or e.__class__.__name__
-            job_log(f"⛔ {e}")
+                job["error"] = str(e) or e.__class__.__name__
+            logf(f"⛔ {e}")
             if not isinstance(e, (SystemExit, CloreError, RuntimeError)):
-                job_log(traceback.format_exc(limit=3))
+                logf(traceback.format_exc(limit=3))
         finally:
             with JOB_LOCK:
-                JOB["running"] = False
+                job["running"], job["ended"] = False, time.time()
 
     threading.Thread(target=worker, daemon=True).start()
+    return jid
 
 
 # ---------- запуск на своём ПК ----------
@@ -230,6 +260,7 @@ def env_state():
                        "value": "" if secret and val else val,
                        "hint": (val[:4] + "…" + val[-4:]) if secret and len(val) > 10 else ""}
     api_url = env.get("API_URL") or ""
+    live = deploy.live_orders()        # заказы идущих деплоев — не забытые
     alive = bool(api_url and env.get("API_KEY") and deploy.api_alive(api_url, env["API_KEY"], timeout=4))
     return {
         "settings": settings,
@@ -254,10 +285,12 @@ def env_state():
             "alive": alive,
             "rent": current_rent(env.get("ORDER")),
             # заказы прерванной гонки: остаются, только если деплой упал посреди неё
-            "race_orders": [] if JOB["running"] else
-            [x for x in (env.get("RACE_ORDERS") or "").split(",") if x.strip()],
+            "race_orders": [x for x in deploy.env_list(env, "RACE_ORDERS")
+                            if not (x.isdigit() and int(x) in live)],
             # деплой оборвался между запросом на аренду и получением номера заказа
-            "pending_server": "" if JOB["running"] else (env.get("PENDING_SERVER") or ""),
+            "pending_server": ", ".join(x.split("@")[0] for x in deploy.env_list(env, "PENDING_SERVER")
+                                        if not (x.split("@")[0].isdigit()
+                                                and int(x.split("@")[0]) in deploy.live_servers())),
         },
         "defaults": {"ctx": deploy.DEFAULT_CTX, "images": deploy.IMAGES,
                      "api_port": deploy.API_PORT},
@@ -292,7 +325,7 @@ def _market_warmer():
             idle = time.time() - UI_SEEN["t"] > 180
             for pid in list(deploy.PROVIDERS):
                 key = deploy.provider_key(env, pid)
-                if not key or idle or JOB["running"] or blocked_for(key):
+                if not key or idle or running_jobs() or blocked_for(key):
                     continue
                 try:
                     clore = deploy.client(env, provider=pid)
@@ -499,6 +532,7 @@ def api_get(path, q):
             min_net=num("min_net", deploy.MIN_NET_DOWN_MBPS),
             need_ram=num("ram", 0),
             allow_old_gpu=(q.get("old_gpu") or [""])[0] == "1",
+            allow_slow_region=(q.get("slow_region") or [""])[0] == "1",
             sort=(q.get("sort") or ["value"])[0] if (q.get("sort") or [""])[0] in ("value", "price") else "value",
             balance_usd=bal_usd or None,
             hidden=hidden,
@@ -513,6 +547,7 @@ def api_get(path, q):
         if want - set(by_id):
             picked += [o for o in deploy.find_offers(clore, **same, need_vram=0, need_disk=0, min_net=0,
                                                      allow_old_gpu=True, blacklist=(), min_reliability=0,
+                                                     allow_slow_region=True,
                                                      check_driver=False, limit=100_000)
                        if int(o["id"]) in want - set(by_id)]
         # Какой контекст модель получит на каждом сервере — та же оценка, что у деплоя.
@@ -567,10 +602,18 @@ def api_get(path, q):
 
     if path == "/api/job":
         with JOB_LOCK:
-            return {"running": JOB["running"], "stopping": JOB["running"] and JOB_STOP.is_set(),
-                    "log": list(JOB["log"]), "result": JOB["result"],
-                    "error": JOB["error"], "title": JOB["title"], "prev_order": JOB["prev"],
-                    "elapsed": int(time.time() - JOB["started"]) if JOB["started"] else 0}
+            job = pick_job((q.get("id") or [""])[0])
+            brief = lambda j: {  # noqa: E731
+                "id": j["id"], "title": j["title"], "running": j["running"], "error": j["error"],
+                "race": j["race"], "stopping": j["running"] and j["stop"].is_set(),
+                "status": (j["result"] or {}).get("status"),
+                "orders": [str(o) for o in deploy.live_orders(j["id"])],
+                "elapsed": int((j["ended"] or time.time()) - j["started"]) if j["started"] else 0}
+            jobs = [brief(j) for j in JOBS.values() if j["started"]]
+            if not job:
+                return {"id": 0, "running": False, "stopping": False, "log": [], "result": None,
+                        "error": None, "title": None, "elapsed": 0, "jobs": jobs}
+            return {**brief(job), "log": list(job["log"]), "result": job["result"], "jobs": jobs}
 
     raise FileNotFoundError(path)
 
@@ -722,7 +765,7 @@ def api_post(path, body, local=True):
         preset = deploy.load_preset()
         if not preset.get("model"):
             raise ValueError("пресет по умолчанию не задан")
-        body = {**preset, "force": bool((body or {}).get("force")),
+        body = {**preset, "force": bool((body or {}).get("force")), "parallel": bool((body or {}).get("parallel")),
                 "dry_run": bool((body or {}).get("dry_run"))}
         path = "/api/deploy"
 
@@ -737,6 +780,7 @@ def api_post(path, body, local=True):
             "min_net": _num(body.get("min_net"), "сеть"),
             "min_ram": _num(body.get("min_ram"), "RAM"),
             "allow_old_gpu": bool(body.get("old_gpu")),
+            "slow_region": bool(body.get("slow_region")),     # не скрывать серверы в Китае
             "currency": body.get("currency") or "auto",   # валюта списания; USD — только отображение
             "order_type": body.get("order_type") or "on-demand",
             # очередь серверов из UI: не поднялся первый — деплой идёт ко второму.
@@ -767,25 +811,27 @@ def api_post(path, body, local=True):
             raise ValueError(f"не задан API-ключ {title} (вкладка «Настройки»)")
         if not env.get("API_KEY"):
             raise ValueError("не задан ключ вашего API (вкладка «Настройки»)")
-        with JOB_LOCK:
-            if JOB["running"]:
-                raise ValueError("деплой уже идёт — дождитесь его или нажмите «Остановить деплой»")
+        busy = running_jobs()
+        if busy and not cfg["dry_run"] and not body.get("parallel"):
+            raise ValueError("деплой уже идёт — дождитесь его, остановите или запустите второй "
+                             "параллельно (кнопка на вкладке «Деплой»)")
+        if busy:
+            cfg["force"] = True          # второй сервер — это и есть «ещё один»
         # Раньше «деплой запущен» показывался и тогда, когда модель уже работала: задача
         # тихо завершалась статусом already-running, и было непонятно, что произошло
         if (not cfg["force"] and not cfg["dry_run"] and env.get("ORDER") and env.get("API_URL")
                 and deploy.api_alive(env["API_URL"], env.get("API_KEY") or "", timeout=5)):
             raise ValueError(f"заказ {env['ORDER']} уже работает ({env['API_URL']}). Нужен ещё "
                              f"один сервер — поставьте галочку «арендовать ещё один сервер»")
-        run_deploy(cfg)
-        return {"ok": True}
+        return {"ok": True, "job": run_deploy(cfg)}
 
     if path == "/api/deploy/stop":
         with JOB_LOCK:
-            running = JOB["running"]
-        if not running:
-            raise ValueError("деплой не идёт")
-        JOB_STOP.set()
-        job_log("⏹ остановка по кнопке")
+            job = pick_job(body.get("id"))
+            if not job or not job["running"]:
+                raise ValueError("деплой не идёт")
+            job["stop"].set()
+        job_log("⏹ остановка по кнопке", job["id"])
         # Заказы отменяет сам поток деплоя — те, что он арендовал. Отсюда их трогать
         # нельзя: по номеру из .env можно было отменить чужой работающий сервер, а заказ,
         # который создаётся в эту секунду, в .env ещё не записан.
@@ -807,22 +853,23 @@ def api_post(path, body, local=True):
                                f"оплачиваться: {err}")
         # .env читаем заново: пока шла отмена, деплой мог записать туда новый заказ
         fresh = deploy.load_env()
-        race = [x for x in (fresh.get("RACE_ORDERS") or "").split(",") if x.strip()]
-        if str(oid) in race:
-            deploy.save_env_keys({"RACE_ORDERS": ",".join(x for x in race if x != str(oid))})
-        current = str(fresh.get("ORDER") or "")
-        if str(oid) in (current, str(env.get("ORDER") or "")):
+        # Чей это заказ, спрашиваем до чистки списков. Единственный заказ идущего деплоя — значит,
+        # останавливаем и его: иначе поток примет отменённый сервер за неподнявшийся и арендует
+        # следующий. Один из нескольких в гонке — она продолжится без него
+        owner = deploy.live_job(oid)
+        alone = owner is not None and len(deploy.live_orders(owner)) <= 1
+        deploy.env_list_edit("RACE_ORDERS", drop=[oid])
+        deploy.forget_live(oid)
+        if alone:
             with JOB_LOCK:
-                # Отключить прежний сервер, пока ставится новый, — обычное дело: деплой от этого
-                # останавливаться не должен. Раньше он принимал его за свой и отменял всё
-                running = JOB["running"] and str(oid) != JOB["prev"]
-            if running:
-                # это заказ идущего деплоя — останавливаем его, иначе поток примет
-                # отменённый сервер за неподнявшийся и арендует следующий из очереди
-                JOB_STOP.set()
-                job_log(f"заказ {oid} отменён вручную — останавливаю деплой")
-            if str(oid) == current:
-                deploy.save_env_keys({"ORDER": "", "SERVER": "", "API_URL": "", "SSH": ""})
+                job = JOBS.get(owner)
+                if job:
+                    job["stop"].set()
+            if job:
+                job_log(f"заказ {oid} отменён вручную — останавливаю деплой", owner)
+        current = str(fresh.get("ORDER") or "")
+        if str(oid) == current:
+            deploy.save_env_keys({"ORDER": "", "SERVER": "", "API_URL": "", "SSH": ""})
         return {"ok": True, "cancelled": oid}
 
     if path == "/api/bench":
@@ -833,10 +880,8 @@ def api_post(path, body, local=True):
         return {"ok": bool(speed), "tokens_per_sec": speed}
 
     if path == "/api/use":
-        """Переключить .env и OpenCode на уже существующий заказ Clore."""
-        with JOB_LOCK:
-            if JOB["running"]:
-                raise ValueError("идёт деплой — переключаться на другой заказ можно после него")
+        """Переключить .env и OpenCode на уже существующий заказ Clore. Идущему деплою это не
+        мешает: его заказы ведутся отдельно, текущим он станет, когда модель ответит."""
         oid = int(body["order"])
         clore = cli(env, body)
         order = clore.order(oid)
@@ -1002,23 +1047,22 @@ def _stop_job_on_exit():
     и ждём отмены заказов. Обычный деплой не трогаем: сервер доустановится сам, но о том,
     что он оплачивается, говорим.
     """
-    with JOB_LOCK:
-        running, race = JOB["running"], JOB.get("race")
-    if not running:
-        return
-    if not race:
+    jobs = running_jobs()
+    races = [j for j in jobs if j["race"]]
+    if any(not j["race"] for j in jobs):
         print("⚠️ деплой шёл и прерван: арендованный сервер продолжает оплачиваться. "
               "Отменить заказ: python stop.py", flush=True)
+    if not races:
         return
     print("идёт параллельная установка — отменяю её заказы, не закрывайте окно…", flush=True)
-    JOB_STOP.set()
+    for j in races:
+        j["stop"].set()
     t0 = time.time()
     try:
         while time.time() - t0 < 300:
-            with JOB_LOCK:
-                if not JOB["running"]:
-                    print("заказы гонки отменены", flush=True)
-                    return
+            if not any(j["running"] for j in races):
+                print("заказы гонки отменены", flush=True)
+                return
             time.sleep(1)
     except KeyboardInterrupt:
         pass

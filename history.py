@@ -243,6 +243,23 @@ def measured(gpu, gpu_count, repo, gguf=None, vram_gb=None, ctx_model=None, cpu_
             "n_cpu_moe": best.get("n_cpu_moe")}
 
 
+NET_DAYS = 14             # сколько верим замеру скорости: каналы меняются
+
+
+def site_speeds(now=None):
+    """
+    {точка подключения: Мбит/с} — с какой скоростью веса качались оттуда на деле (медиана за
+    NET_DAYS). Площадка показывает замер до ближайшего узла: 2026-12-22 у серверов в Китае
+    стояло 1700 Мбит/с, а с Hugging Face шло от 1 до 70.
+    """
+    now = now or time.time()
+    seen = {}
+    for r in load():
+        if r.get("event") == "net" and r.get("site") and now - (r.get("t") or 0) < NET_DAYS * 86400:
+            seen.setdefault(str(r["site"]), []).append(float(r.get("mbps") or 0))
+    return {k: sorted(v)[len(v) // 2] for k, v in seen.items()}
+
+
 def open_ready(provider=None):
     """Наши поднявшиеся и ещё не закрытые заказы — их сторожит idlewatch."""
     return [o for o in orders().values()

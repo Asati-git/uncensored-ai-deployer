@@ -462,13 +462,14 @@ function renderCurrent() {
   const c = state.env?.current || {};
   const box = $('current');
   $('current-actions').classList.toggle('hidden', !c.order && !c.api_url);
-  $('d-force-box').classList.toggle('hidden', !c.order);
+  // пока идёт другой деплой, второй сервер и так подразумевается — см. renderDeployButtons
+  $('d-force-box').classList.toggle('hidden', !c.order || state.jobRunning);
   if (!c.order) $('d-force').checked = false;
   // Заказы гонки, которую прервали (упал UI или компьютер): они оплачиваются, а в карточку
   // как «текущий» не попадают — без этого предупреждения про них никто бы не узнал
   const race = (c.race_orders || []);
   const raceNote = (race.length
-    ? `<p class="warn-text">⚠ Остались заказы прерванной параллельной установки: ${race.map(esc).join(', ')}.
+    ? `<p class="warn-text">⚠ Остались заказы прерванного деплоя: ${race.map(esc).join(', ')}.
        Они оплачиваются — отмените их на вкладке «Заказы» (или <code>python stop.py</code>).</p>` : '')
     + (c.pending_server
       ? `<p class="warn-text">⚠ Деплой оборвался в момент аренды сервера ${esc(c.pending_server)}: заказ мог
@@ -485,7 +486,7 @@ function renderCurrent() {
   const r = c.rent;
   const kv = (v, cap, cls = '') => `<div class="kv"><b class="${cls}">${v}</b><span>${cap}</span></div>`;
   box.innerHTML = raceNote + `<div class="grid">
-    ${kv(c.alive ? 'онлайн' : state.jobRunning ? 'поднимается' : 'не отвечает', 'состояние API', c.alive ? 'ok-text' : 'warn-text')}
+    ${kv(c.alive ? 'онлайн' : 'не отвечает', 'состояние API', c.alive ? 'ok-text' : 'warn-text')}
     ${r?.price_usd ? kv(fmtUsd(r.price_usd), 'цена') + kv(`$${(r.cost || 0).toFixed(2)}`, 'потрачено ≈') : ''}
     ${kv(fmtCtx(Number(c.ctx)), 'контекст')}
     ${kv(esc(engineName(c.engine)), 'движок')}
@@ -943,7 +944,7 @@ function offerMatches(query, o) {
 function offersSig() {
   return JSON.stringify([state.provider, state.model?.repo_id, state.gguf_file, state.model?.ctx, $('order-type').value, $('f-vram').value,
     $('f-disk').value, $('f-net').value, $('f-ram').value, $('f-price').value.trim(),
-    Boolean($('f-old-gpu')?.checked), cpuMoeOn(), $('f-sort').value, fullCtxOn()]);
+    Boolean($('f-old-gpu')?.checked), $('f-slow-region').checked, cpuMoeOn(), $('f-sort').value, fullCtxOn()]);
 }
 
 // Сколько VRAM нужно модели с текущим квантом и режимом
@@ -1078,8 +1079,15 @@ function renderOffers() {
     ? `<div class="warn-text">⚠ <span>Из очереди не подойдут — деплой их пропустит:</span>
        <ul class="unfit">${unfit.map((o) => `<li>${o.gpu_count}× ${esc(gpuShort(o.gpu))} · id ${o.id} — <span>${esc(queueProblem(o))}</span></li>`).join('')}</ul>
        <button class="link" id="queue-unfit">Убрать неподходящие</button></div>` : '';
+  // машины за одним адресом делят канал: в гонке это один участник, а платить за всех
+  const sites = new Map();
+  state.offers.forEach((o, i) => { if (o.site) sites.set(o.site, [...(sites.get(o.site) || []), i + 1]); });
+  const twins = [...sites.values()].filter((v) => v.length > 1);
+  const twinNote = twins.length ? `<p class="warn-text">⚠ <span>На одном адресе и делят один канал: ${
+    twins.map((v) => '№ ' + v.join(', ')).join('; ')}. В гонке они тормозят друг друга — оставьте по одному.</span></p>` : '';
+  const farNote = state.offers.some((o) => o.slow_region) ? `<p class="warn-text">⚠ <span>В очереди есть серверы в Китае: Hugging Face оттуда качается в разы медленнее заявленного.</span></p>` : '';
   box.classList.remove('loading');
-  box.innerHTML = staleNote + shortNote + queueBox() + head + ramNote;
+  box.innerHTML = staleNote + shortNote + farNote + twinNote + queueBox() + head + ramNote;
   const on = (id, fn) => { const n = $(id); if (n) n.onclick = fn; };
   on('offers-refresh', () => loadOffers());
   on('queue-unfit', () => { state.offers = state.offers.filter((o) => !queueProblem(o)); renderOffers(); renderPlan(); });
@@ -1123,10 +1131,11 @@ function offerItem(o, i, byRam) {
     // площадка показывает последний замер, а он бывает разовым всплеском: считаем по
     // медиане истории и показываем её, когда она заметно ниже заявленного
     o.net_down_est && o.net_down > o.net_down_est * 1.3
-      ? `<b class="warn-text">по истории ~${Math.round(o.net_down_est)}</b>` : '',
+      ? `<b class="warn-text">${o.net_measured ? 'на деле' : 'по истории'} ~${Math.round(o.net_down_est)}</b>` : '',
     o.download_hours ? `скачает за ~${fmtHours(o.download_hours)}` : '',
   ];
   const host = [
+    o.location ? `<b class="${o.slow_region ? 'warn-text' : ''}">${esc(o.location)}</b>` : '',
     `надёжность ${(o.reliability * 100).toFixed(1)}%`,
     o.rating_count ? `рейтинг ${o.rating.toFixed(1)} (${o.rating_count})` : '',
     `аренда до ${o.mrl_hours != null ? fmtHours(o.mrl_hours) : '?'}`,
@@ -1259,6 +1268,7 @@ async function loadOffers() {
       // без модели движок неизвестен — тогда показываем всё, включая старые карты
       engine: effEngine(), quant: state.model?.precision || '',
       old_gpu: $('f-old-gpu')?.checked ? '1' : '',
+      slow_region: $('f-slow-region').checked ? '1' : '',
       // по ним сервер оценивает скорость генерации на каждой карте
       read_gpu: String(tokenRead()[0]), read_ram: String(tokenRead()[1]),
       sort: $('f-sort').value,
@@ -1339,6 +1349,7 @@ function moreFiltersNote() {
   if (Number(v('f-ram'))) parts.push(`RAM ≥ ${v('f-ram')} ГБ`);
   if (Number(v('f-net'))) parts.push(`сеть ≥ ${v('f-net')} Мбит/с`);
   if ($('f-old-gpu').checked) parts.push('старые GPU');
+  if ($('f-slow-region').checked) parts.push('Китай тоже');
   $('more-filters-sum').innerHTML = parts.map((x) => `<span>${esc(x)}</span>`).join('');
 }
 
@@ -1373,7 +1384,7 @@ function renderPlan() {
            первой, остальные отменю:`
         : queue.length > 1 ? 'пробую по порядку, пока один не поднимется:' : 'сервер:'}</div>
        <ol class="plan-queue">${queue.map((o) => `<li><b>${o.gpu_count}× ${esc(gpuShort(o.gpu))}</b>
-         <span class="muted seg"><span>${o.vram_gb} ГиБ VRAM</span><span>${fmtUsd(o.price_used)}</span>${
+         <span class="muted seg"><span>${o.vram_gb} ГиБ VRAM</span><span>${fmtUsd(o.price_used)}</span>${o.location ? `<span>${esc(o.location)}</span>` : ''}${
            ctxOnServer(o, true) ? `<span>${ctxOnServer(o, true)}</span>` : ''}<span>id ${o.id}</span></span>${queueProblem(o)
            ? ` <span class="warn-text">⛔ <span>${esc(queueProblem(o))}</span></span>` : ''}</li>`).join('')}</ol>
        ${state.offersSig && state.offersSig !== offersSig()
@@ -1391,6 +1402,12 @@ function renderPlan() {
 }
 
 // ───────── деплой ─────────
+// показать журнал только что запущенного деплоя; итог — тостом, даже если он уже кончился
+function watchJob(id) {
+  state.jobSel = state.jobNew = id || null;
+  state.logStick = true;
+}
+
 async function startDeploy(dryRun) {
   if (!state.model) return toast('сначала выберите модель', true);
   const price = priceValue();
@@ -1413,7 +1430,8 @@ async function startDeploy(dryRun) {
   const btn = dryRun ? $('btn-dry') : $('btn-deploy');
   busy(btn, true, dryRun ? 'проверяю…' : 'запускаю…');
   try {
-    await api('/api/deploy', {
+    const started = await api('/api/deploy', {
+      parallel: liveJobs().length > 0,
       provider: state.provider,
       model: state.model.repo_id,
       ctx: fullCtxOn() ? fullCtx() : ($('model-ctx').value || state.model.ctx),
@@ -1430,6 +1448,7 @@ async function startDeploy(dryRun) {
       min_net: $('f-net').value || '',
       min_ram: $('f-ram').value || '',
       old_gpu: Boolean($('f-old-gpu')?.checked),
+      slow_region: $('f-slow-region').checked,
       image: $('d-image').value.trim(),
       ssh_password: $('d-ssh').value.trim(),
       gguf_file: state.gguf_file || '',
@@ -1441,7 +1460,7 @@ async function startDeploy(dryRun) {
       dry_run: !!dryRun,
     });
     document.querySelector('.tab[data-tab="deploy"]').click();
-    state.jobSeenRunning = true;      // итог этой задачи покажем тостом, даже если она уже кончилась
+    watchJob(started.job);
     // «арендовать ещё один» — разовое решение: оставленная галочка арендовала бы
     // дополнительный сервер и в следующий раз
     if (!dryRun) $('d-force').checked = false;
@@ -1451,13 +1470,50 @@ async function startDeploy(dryRun) {
   finally { busy(btn, false); }
 }
 
-function renderJobPill(j) {
-  const pill = $('job-pill');
-  if (!pill) return;
-  pill.classList.toggle('hidden', !j?.running);
-  if (j?.running) {
-    pill.textContent = `${j.stopping ? 'останавливаю деплой' : 'идёт деплой'}${j.title ? ' · ' + j.title.split('/').pop() : ''} · ${Math.floor(j.elapsed / 60)} мин`;
+const jobName = (j) => (j.title || 'деплой').split('/').pop();
+const liveJobs = () => (state.jobs || []).filter((j) => j.running);
+
+function renderJobPill() {
+  const pill = $('job-pill'), live = liveJobs();
+  pill.classList.toggle('hidden', !live.length);
+  if (live.length === 1) {
+    const j = live[0];
+    pill.textContent = `${j.stopping ? 'останавливаю деплой' : 'идёт деплой'} · ${jobName(j)} · ${Math.floor(j.elapsed / 60)} мин`;
+  } else if (live.length) pill.textContent = `идёт деплоев: ${live.length}`;
+}
+
+// Переключатель журналов: появляется, когда деплоев больше одного
+function renderJobTabs() {
+  const box = $('job-tabs'), jobs = state.jobs || [];
+  const live = liveJobs();
+  // законченные показываем рядом с идущими, а сами по себе — только два последних
+  const show = jobs.filter((j) => j.running || live.length || j.id > (jobs.at(-1)?.id || 0) - 2);
+  box.classList.toggle('hidden', show.length < 2);
+  const mark = (j) => (j.running ? '<span class="spin"></span>' : j.error ? '⛔' : j.status === 'ready' ? '✅' : '⏹');
+  const html = show.map((j) => `<button role="tab" class="${j.id === state.jobId ? 'on' : ''}" data-job="${j.id}">${mark(j)}
+    <b>${esc(jobName(j))}</b> <span class="muted">${Math.floor(j.elapsed / 60)} мин</span></button>`).join('');
+  if (box.dataset.raw === html) return;
+  box.dataset.raw = html;
+  box.innerHTML = html;
+  box.querySelectorAll('[data-job]').forEach((b) => {
+    b.onclick = () => { state.jobSel = Number(b.dataset.job); state.logStick = true; pollJob(); };
+  });
+}
+
+// Кнопки запуска. Идущий деплой их не запирает: второй ставится рядом, на своих серверах
+function renderDeployButtons() {
+  const live = liveJobs(), full = live.length >= 4;
+  for (const [id, text] of [['btn-deploy', 'Арендовать и развернуть'], ['btn-p-deploy', 'Развернуть пресет']]) {
+    const b = $(id);
+    if (Number(b.dataset.busy || 0)) continue;
+    const label = live.length ? `${text} параллельно` : text;
+    if (b.dataset.label !== label) { b.dataset.label = label; b.textContent = label; }
+    b.disabled = full;
   }
+  const note = $('d-parallel');
+  note.classList.toggle('hidden', !live.length);
+  note.textContent = live.length
+    ? `Сейчас ставится: ${live.map(jobName).join(', ')}. Этот запуск пойдёт отдельно, на своих серверах. «Текущим» станет тот, что ответит последним, — переключиться можно на вкладке «Заказы».` : '';
 }
 
 // Лог прокручивается за новыми строками, только пока человек сам внизу. Раньше его
@@ -1488,13 +1544,21 @@ function pollJob() {
   clearInterval(state.polling);
   let fails = 0;
   let lastState = 0;
+  const my = nextReq('job');
   const tick = async () => {
     try {
-      const j = await api('/api/job', null, 8000);
+      const j = await api('/api/job' + (state.jobSel ? `?id=${state.jobSel}` : ''), null, 8000);
+      if (!isLatest('job', my)) return;          // журнал успели переключить
       fails = 0;
-      state.jobRunning = j.running;
-      state.jobPrev = j.prev_order || '';     // сервер, работавший до этого деплоя
-      renderJobPill(j);
+      const before = new Map((state.jobs || []).map((x) => [x.id, x.running]));
+      // программа постарше отвечает без списка — тогда деплой один
+      state.jobs = j.jobs || (j.elapsed || j.running ? [{ ...j, id: 1, orders: [] }] : []);
+      state.jobId = j.id;
+      const live = liveJobs();
+      state.jobRunning = live.length > 0;
+      renderJobPill();
+      renderJobTabs();
+      renderDeployButtons();
       // Ссылки в логе кликабельны: при ошибках туда пишется, куда идти (страница модели,
       // токены Hugging Face). Текст экранируем, ссылкой делаем только http(s)-адрес
       const logBox = $('job-log');
@@ -1508,38 +1572,28 @@ function pollJob() {
       }
       stickLog();
       renderJobNow(j);
-      $('page-deploy').classList.toggle('running', j.running);
+      $('page-deploy').classList.toggle('running', live.length > 0);
       $('job-elapsed').textContent = j.running ? `· идёт ${Math.floor(j.elapsed / 60)} мин ${j.elapsed % 60} с` : '';
-      $('btn-deploy').disabled = j.running;
-      $('btn-dry').disabled = j.running;
-      $('btn-p-deploy').disabled = j.running;
-      $('btn-p-dry').disabled = j.running;
       const stopBtn = $('btn-job-stop');
       stopBtn.classList.toggle('hidden', !j.running);
       // Пока поток деплоя отменяет то, что успел арендовать, кнопка показывает это,
       // а не выглядит так, будто нажатие не сработало
       stopBtn.disabled = Boolean(j.stopping);
       stopBtn.textContent = j.stopping ? 'Останавливаю… (отменяю арендованное)' : 'Остановить деплой';
-      if (j.running) {
-        state.jobSeenRunning = true;
-        // Деплой пишет номер заказа в .env по ходу дела. Без этого карточка «Текущий
-        // сервер» до самого конца показывала прошлое состояние, и «Отменить заказ»
-        // отвечало «нет активного заказа» про уже оплачиваемый сервер
-        if (Date.now() - lastState > 10000) { lastState = Date.now(); loadState().catch(() => {}); }
-      } else {
-        clearInterval(state.polling);
-        state.polling = null;
-        await loadState();
-        // Итог показываем, только если задача шла у нас на глазах. Раньше при каждой
-        // загрузке страницы всплывал тост про деплой часовой давности
-        if (state.jobSeenRunning) {
-          state.jobSeenRunning = false;
-          if (j.error) toast('деплой не завершён: ' + j.error, true);
-          else if (j.result?.status === 'ready') toast('модель готова: ' + j.result.api_url);
-          else if (j.result?.status === 'already-running') toast('модель уже работает — новый сервер не арендован');
-          else if (j.result?.status === 'stopped') toast('деплой остановлен');
-        }
+      // Итог показываем, только если задача шла у нас на глазах. Раньше при каждой
+      // загрузке страницы всплывал тост про деплой часовой давности
+      for (const x of state.jobs) {
+        if (x.running || !(before.get(x.id) || x.id === state.jobNew)) continue;
+        if (x.id === state.jobNew) state.jobNew = null;
+        const who = state.jobs.length > 1 ? `${jobName(x)}: ` : '';
+        if (x.error) toast(who + 'деплой не завершён: ' + x.error, true);
+        else if (x.status === 'ready') toast(who + 'модель готова');
+        else if (x.status === 'already-running') toast('модель уже работает — новый сервер не арендован');
+        else if (x.status === 'stopped') toast(who + 'деплой остановлен');
+        lastState = 0;
       }
+      if (Date.now() - lastState > 10000) { lastState = Date.now(); await loadState().catch(() => {}); }
+      if (!live.length) { clearInterval(state.polling); state.polling = null; }
     } catch (e) {
       // Один неудачный опрос — не повод паниковать, три подряд — UI-сервер не отвечает
       if (++fails >= 3) {
@@ -1578,7 +1632,6 @@ async function loadOrders() {
         </div>`;
       const use = item.querySelector('[data-act="use"]');
       if (use) use.onclick = async () => {
-        if (state.jobRunning) return toast('идёт деплой — переключаться на другой заказ можно после него', true);
         busy(use, true); try {
           const r = await api('/api/use', { order: o.id, provider: state.provider });
           toast(`переключено на заказ ${o.id}: ${r.model ? r.model.split('/').pop() + ', ' : ''}контекст ${fmtCtx(r.ctx)}`);
@@ -1675,7 +1728,8 @@ async function cancelOrder(order, btn) {
       ? 'деплой ещё не арендовал сервер — чтобы прервать его, нажмите «Остановить деплой»'
       : 'нет активного заказа', true);
   }
-  const ofJob = state.jobRunning && String(id) === String(state.env?.current?.order) && String(id) !== state.jobPrev;
+  // единственный сервер идущего деплоя: без него деплою продолжать нечего
+  const ofJob = liveJobs().some((j) => j.orders.length === 1 && j.orders[0] === String(id));
   if (!confirm(`Отменить заказ ${id}?${ofJob ? ' Это сервер идущего деплоя — деплой остановится.' : ''}
 Сервер освободится, скачанная модель будет удалена.`)) return;
   busy(btn, true, 'отменяю…');
@@ -2138,7 +2192,7 @@ function renderLocal(s) {
       busy(e.target, true, 'пишу…');
       try {
         const { paths } = await api('/api/local/opencode', {});
-        toast('OpenCode переключён на модель этого ПК: ' + paths[0]);
+        toast('Модель этого ПК добавлена в OpenCode: ' + paths[0]);
       } catch (err) { toast(err.message, true); } finally { busy(e.target, false); }
     };
     if ($('btn-local-fw')) {
@@ -2247,7 +2301,7 @@ $('btn-opencode').onclick = async () => {
     // путь показываем прямо в карточке: при проблеме «модели нет в списке» ищут именно его
     state.opencodeNote = `<p class="muted">Провайдер записан в <code>${esc(paths[0])}</code>${
         paths.length > 1 ? ` и ещё ${paths.length - 1} копии` : ''}. Перезапустите OpenCode
-        и выберите провайдера «uncensored».</p>`;
+        и выберите в списке эту модель. Модели других ваших серверов остаются в нём же.</p>`;
     renderCurrent();
     toast('конфиг OpenCode обновлён');
   } catch (e) { toast(e.message, true); }
@@ -2267,7 +2321,7 @@ $('f-sort').onchange = () => { localStorage.setItem('offersSort', $('f-sort').va
 // Фильтр применяется к уже загруженному списку — поэтому мгновенно и без запроса к площадке
 $('f-gpu').oninput = () => { if (state.offersData) renderOffers(); };
 $('f-gpu').onkeydown = (e) => { if (e.key === 'Enter') loadOffers(); };
-['order-type', 'f-vram', 'f-disk', 'f-net', 'f-ram', 'f-price', 'f-old-gpu'].forEach((id) => { $(id).addEventListener('change', scheduleOffers); });
+['order-type', 'f-vram', 'f-disk', 'f-net', 'f-ram', 'f-price', 'f-old-gpu', 'f-slow-region'].forEach((id) => { $(id).addEventListener('change', scheduleOffers); });
 $('status-pill').onclick = () => {
   if (state.env && !providerReady()) return openSetting(state.providers.find((p) => p.id === state.provider)?.key || 'CLORE_API_KEY');
   if (state.where !== 'clore') setWhere('clore');
@@ -2282,12 +2336,14 @@ $('btn-dry').onclick = () => startDeploy(true);
 $('btn-cancel').onclick = (e) => cancelOrder(null, e.target);
 $('d-race').onchange = renderPlan;
 $('btn-job-stop').onclick = async () => {
-  if (!confirm('Остановить деплой? Заказы, которые он успел арендовать, будут отменены.')) return;
+  const many = liveJobs().length > 1, cur = liveJobs().find((j) => j.id === state.jobId);
+  if (!confirm(many && cur ? `Остановить деплой ${jobName(cur)}? Его заказы будут отменены, остальные деплои продолжатся.`
+    : 'Остановить деплой? Заказы, которые он успел арендовать, будут отменены.')) return;
   const btn = $('btn-job-stop');
   btn.disabled = true;
   btn.textContent = 'Останавливаю…';
   try {
-    await api('/api/deploy/stop', {});
+    await api('/api/deploy/stop', { id: state.jobId });
     toast('останавливаю — если сервер уже арендован, деплой сам отменит его (см. лог)');
     if (!state.polling) pollJob();
   } catch (e) {
@@ -2363,7 +2419,7 @@ if ($('job-pill')) {
 // Хранится на сервере (preset.json рядом с .env), а не в браузере: deploy.bat без флагов
 // разворачивает именно его. Поля, которых нет в форме пресета (площадка, фильтры серверов),
 // приходят из «Взять текущий выбор» и живут в state.presetExtra.
-const PRESET_EXTRA = ['provider', 'currency', 'full_ctx', 'gpu_filter', 'min_net', 'min_ram', 'old_gpu', 'sort', 'image', 'engine'];
+const PRESET_EXTRA = ['provider', 'currency', 'full_ctx', 'gpu_filter', 'min_net', 'min_ram', 'old_gpu', 'slow_region', 'sort', 'image', 'engine'];
 
 function fillPreset(p) {
   p = p || {};
@@ -2454,6 +2510,7 @@ $('btn-p-take').onclick = () => {
     min_net: $('f-net').value,
     min_ram: $('f-ram').value,
     old_gpu: Boolean($('f-old-gpu')?.checked),
+    slow_region: $('f-slow-region').checked,
     full_ctx: fullCtxOn(),
     sort: $('f-sort').value,
     image: $('d-image').value.trim(),
@@ -2480,10 +2537,10 @@ async function deployPreset(dryRun) {
   busy(btn, true, dryRun ? 'проверяю…' : 'запускаю…');
   try {
     await savePreset(true);        // ставим ровно то, что видно в полях
-    await api('/api/preset/deploy', { dry_run: !!dryRun });
+    const started = await api('/api/preset/deploy', { dry_run: !!dryRun, parallel: liveJobs().length > 0 });
     if (state.where !== 'clore') setWhere('clore');
     document.querySelector('.tab[data-tab="deploy"]').click();
-    state.jobSeenRunning = true;
+    watchJob(started.job);
     pollJob();
     toast(dryRun ? 'проверка пресета запущена' : 'деплой пресета запущен — следите за логом');
   } catch (e) { toast(e.message, true); }

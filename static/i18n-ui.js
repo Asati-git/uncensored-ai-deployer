@@ -468,7 +468,7 @@ Object.assign(window.I18N_EN.exact, {
   '· id в API:': '· API id:',
   'скопировано': 'copied',
   'Провайдер записан в': 'Provider written to',
-  '. Перезапустите OpenCode и выберите провайдера «uncensored».': '. Restart OpenCode and select the "uncensored" provider.',
+  '. Перезапустите OpenCode и выберите в списке эту модель. Модели других ваших серверов остаются в нём же.': '. Restart OpenCode and pick this model from the list. Models on your other servers stay there too.',
   'конфиг OpenCode обновлён': 'OpenCode config updated',
   'замер не удался — API не ответил': 'measurement failed — the API didn\'t respond',
   // Claude Code / Desktop
@@ -579,7 +579,7 @@ window.I18N_EN.patterns.push(
   [/^модель готова: (.+)$/, 'model ready: $1'],
   [/^не запустилось: (.+)$/, 'failed to start: $1'],
   [/^сохранено: (.+)$/, 'saved: $1'],
-  [/^OpenCode переключён на модель этого ПК: (.+)$/, 'OpenCode switched to this PC\'s model: $1'],
+  [/^Модель этого ПК добавлена в OpenCode: (.+)$/, 'This PC\'s model added to OpenCode: $1'],
 
   // ───────── строка метрик модели (сегменты через « · ») ─────────
   [/^⬇ (\S+) за 30 дней · (.+)$/, '⬇ $1 in 30 days · $2'],
@@ -659,12 +659,12 @@ window.I18N_EN.patterns.push(
   [/^тип заказа: (.+) · оплата: автоматически USDC, BTC или CLORE по курсу$/, 'order type: $1 · payment: automatically USDC, BTC or CLORE at the current rate'],
 
   // ───────── текущий сервер, OpenCode, Claude ─────────
-  [/^⚠ Остались заказы прерванной параллельной установки: (.+)\. Они оплачиваются — отмените их на вкладке «Заказы» \(или$/,
-    '⚠ Orders left over from an interrupted parallel install: $1. They are being billed — cancel them on the "Orders" tab (or'],
+  [/^⚠ Остались заказы прерванного деплоя: (.+)\. Они оплачиваются — отмените их на вкладке «Заказы» \(или$/,
+    '⚠ Orders left over from an interrupted deploy: $1. They are being billed — cancel them on the "Orders" tab (or'],
   [/^⚠ Деплой оборвался в момент аренды сервера (.+): заказ мог создаться и оплачиваться\. Проверьте вкладку «Заказы» \(или$/,
     '⚠ The deploy was cut off while renting server $1: the order may have been created and is being billed. Check the "Orders" tab (or'],
-  [/^и ещё (\d+) копии\. Перезапустите OpenCode и выберите провайдера «uncensored»\.$/,
-    'and $1 more copies. Restart OpenCode and select the "uncensored" provider.'],
+  [/^и ещё (\d+) копии\. Перезапустите OpenCode и выберите в списке эту модель\. Модели других ваших серверов остаются в нём же\.$/,
+    'and $1 more copies. Restart OpenCode and pick this model from the list. Models on your other servers stay there too.'],
   [/^Модель «(.+)» прописана как сторонний провайдер \(конфигурация «(.+)»\)\. Осталось:$/,
     'The model "$1" is registered as a third-party provider (configuration "$2"). What\'s left:'],
   [/^(\d+) ток\/с$/, '$1 tok/s'],
@@ -1002,4 +1002,31 @@ window.I18N_EN.patterns.push(
   [/^дороже вашего потолка \$([\d.]+)\/ч$/, 'above your limit of $$1/h'],
   [/^ни один сервер очереди не подходит: (.+)\. Выберите другие на вкладке «Сервер»(.*)$/, (m, why, tail) => `no queued server is suitable: ${tr(why)}. Pick others on the "Server" tab${tail.includes('снимите') ? ', a smaller quant, or uncheck "full context only"' : ' or a smaller quant'}`],
   [/^полный контекст (\d+) не влезает ни на один из (\d+) серверов — заказов не было\. .*$/, 'the full context of $1 does not fit on any of the $2 servers — nothing was rented. Uncheck "full context only", pick a smaller quant or bigger cards'],
+);
+
+// ───────── несколько деплоев сразу ─────────
+Object.assign(window.I18N_EN.exact, {
+  'Арендовать и развернуть параллельно': 'Rent and deploy in parallel',
+  'Развернуть пресет параллельно': 'Deploy preset in parallel',
+});
+window.I18N_EN.patterns.unshift(
+  [/^Остановить деплой (\S+)\? Его заказы будут отменены, остальные деплои продолжатся\.$/, 'Stop the deploy of $1? Its orders will be cancelled, the other deploys go on.'],
+  [/^идёт деплоев: (\d+)$/, 'deploys running: $1'],
+  [/^Сейчас ставится: (.+)\. Этот запуск пойдёт отдельно, на своих серверах\. .*$/, 'Being set up now: $1. This one will run separately, on its own servers. The one that comes up last becomes "current" — switch on the "Orders" tab.'],
+  [/^(\S+): (деплой не завершён: .+|модель готова|деплой остановлен)$/, '$1: $2'],
+);
+Object.assign(window.I18N_EN.exact, { 'модель готова': 'the model is ready' });
+
+// ───────── страна и настоящая скорость сервера ─────────
+Object.assign(window.I18N_EN.exact, {
+  'показывать серверы в Китае': 'show servers in China',
+  'Китай тоже': 'China included',
+  'в Китае — Hugging Face оттуда почти не качается': 'in China — Hugging Face barely downloads from there',
+  'Hugging Face из Китая качается в разы медленнее заявленного: по замерам 1–390 Мбит/с при обещанных 700–1700. Установка идёт часами, а сервер оплачивается':
+    'Hugging Face downloads from China are several times slower than declared: measured 1–390 Mbps against the promised 700–1700. The install takes hours while the server is billed',
+  'В очереди есть серверы в Китае: Hugging Face оттуда качается в разы медленнее заявленного.': 'There are servers in China in the queue: Hugging Face downloads from there are several times slower than declared.',
+});
+window.I18N_EN.patterns.unshift(
+  [/^на деле ~(\d+)$/, 'measured ~$1'],
+  [/^На одном адресе и делят один канал: (.+)\. В гонке они тормозят друг друга — оставьте по одному\.$/, 'On the same address and sharing one uplink: $1. In a race they slow each other down — keep one of each.'],
 );
