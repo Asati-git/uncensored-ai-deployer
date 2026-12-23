@@ -326,6 +326,7 @@
         <label>RAM ≥ ГБ<input id="f-ram" type="number" step="8" min="0" placeholder="любая"></label>
         <label>Сеть ≥ Мбит/с<input id="f-net" type="number" step="100" min="0" value="200"></label>
         <label class="check" title="Volta (V100), Turing, Pascal: vLLM и TabbyAPI на них не стартуют, llama.cpp работает медленно"><input id="f-old-gpu" type="checkbox"> показывать старые GPU</label>
+        <label class="check" title="Hugging Face из Китая качается в разы медленнее заявленного: по замерам 1–390 Мбит/с при обещанных 700–1700. Установка идёт часами, а сервер оплачивается"><input id="f-slow-region" type="checkbox"> показывать серверы в Китае</label>
       </div></div>
     </details>
     <details class="explain">
@@ -361,6 +362,7 @@
         <label class="wide">SSH-пароль<input id="d-ssh" type="text" placeholder="по умолчанию — случайный, в .env"></label>
       </div></div>
     </details>
+    <p id="d-parallel" class="muted hidden"></p>
     <div class="row">
       <button id="btn-deploy" class="primary big">Арендовать и развернуть</button>
       <button id="btn-dry" class="ghost">Проверить без аренды</button>
@@ -391,7 +393,9 @@
         <button id="btn-job-stop" class="danger small hidden">Остановить деплой</button>
       </div>
     </div>
-    <div id="job-now" class="job-now hidden" data-no-i18n></div>
+    <!-- несколько деплоев сразу: у каждого свой журнал и своя кнопка «Остановить» -->
+    <div id="job-tabs" class="job-tabs hidden" role="tablist"></div>
+    <div id="job-now" class="job-now hidden"></div>
     <pre id="job-log" class="log">— ещё не запускалось —</pre>
   </div>
 </section>

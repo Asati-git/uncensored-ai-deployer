@@ -718,6 +718,10 @@ def server_brief(server, rates=None):
         "net_down_est": net_down_est(server),      # на что рассчитывать: медиана замеров
         "net_tests": len(net_history(server)),
         "net_up": float(((specs.get("net") or {}).get("up") or 0)),
+        # страна и точка подключения, если площадка их сообщает (Clore — нет). По site
+        # запоминается настоящая скорость скачивания: см. history.site_speeds
+        "location": str(server.get("location") or ""),
+        "site": str(server.get("site") or server.get("id") or ""),
         "price_usd": round(usd, 4) if usd else None,            # $/час
         "spot_price_usd": round(spot_usd, 4) if spot_usd else None,
         "pay_currency": cur,

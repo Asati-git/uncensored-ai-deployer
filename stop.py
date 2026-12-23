@@ -16,8 +16,9 @@ import time
 
 import history
 from clore import CloreError, order_access
-from deploy import (PROVIDERS, cancel_order_safe, cancel_pending, client, load_env, log,
-                    provider_key, provider_of, save_env_keys, tg, wallet_balances)
+from deploy import (PROVIDERS, cancel_order_safe, cancel_pending, client, env_list, env_list_edit,
+                    load_env, log, opencode_forget, order_provider, provider_key, provider_of,
+                    save_env_keys, tg, wallet_balances)
 
 # Отмену повторяем долго и настойчиво: неотменённый заказ тикает до конца срока
 # аренды, а это у Clore до 48 часов.
@@ -41,23 +42,23 @@ def main():
     if not provider_key(env, prov):
         log(f"в .env нет {PROVIDERS[prov]['key']}")
         return 1
-    # Параллельная установка держит номера всех своих заказов в RACE_ORDERS. Если деплой
-    # упал посреди гонки, их там может быть десяток, и все оплачиваются — отменяем каждый
-    race = [int(x) for x in (env.get("RACE_ORDERS") or "").split(",") if x.strip().isdigit()]
+    # Идущие деплои держат номера своих заказов в RACE_ORDERS. Если программа упала посреди
+    # гонки, их там может быть десяток, и все оплачиваются — отменяем каждый
+    race = [int(x) for x in env_list(env, "RACE_ORDERS") if x.isdigit()]
     failed = False       # что-то отменить не удалось — но остальное всё равно отменяем
     if not args.order and (race or env.get("PENDING_SERVER")):
-        clore = client(env)
         left = []
         for r in race:
-            if cancel_order_safe(clore, r, None, attempts=ATTEMPTS, pause=RETRY_PAUSE) is None:
-                log(f"заказ гонки {r} отменён")
+            # заказы разных деплоев бывают с разных площадок — каждую помнит журнал аренд
+            cli = client(env, provider=order_provider(env, r))
+            if cancel_order_safe(cli, r, None, attempts=ATTEMPTS, pause=RETRY_PAUSE) is None:
+                log(f"заказ {r} отменён")
+                env_list_edit("RACE_ORDERS", drop=[r])
             else:
                 left.append(r)
-                log(f"⛔ заказ гонки {r} отменить не удалось — он оплачивается")
-        if race:
-            save_env_keys({"RACE_ORDERS": ",".join(str(r) for r in left)})
-        # заказ, который создавался в момент обрыва деплоя: номера нет, есть только сервер
-        pending_ok = cancel_pending(clore, attempts=ATTEMPTS, pause=RETRY_PAUSE)
+                log(f"⛔ заказ {r} отменить не удалось — он оплачивается")
+        # заказы, которые создавались в момент обрыва деплоя: номера нет, есть только сервер
+        pending_ok = cancel_pending(env, attempts=ATTEMPTS, pause=RETRY_PAUSE)
         failed = bool(left) or not pending_ok
         if not env.get("ORDER"):
             return 1 if failed else 0
@@ -82,6 +83,7 @@ def main():
                 save_env_keys(blank)
                 if str(oid) in history.orders():
                     history.record("end", order=oid, how="gone")   # стоимость больше не растёт
+                    opencode_forget(oid)
                 if last:
                     # ответ на отмену потерялся по дороге, но заказа больше нет — она прошла
                     log(f"заказ {oid} отменён")
@@ -111,6 +113,7 @@ def main():
     log(f"заказ {oid} отменён (сервер {order.get('si')}, {host})")
     history.record("end", order=oid, how="stop")
     save_env_keys(blank)
+    opencode_forget(oid)
 
     # Заказ уже отменён. Справка о балансе — необязательный шаг: разовый сбой сети на нём
     # не должен выглядеть как неудачная отмена, иначе пользователь полезет отменять снова.

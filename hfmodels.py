@@ -1753,7 +1753,7 @@ _SHARD_RE = re.compile(r"-0*\d+-of-0*\d+\.gguf$", re.I)
 # тип llama.cpp и запускается штатной сборкой. Поэтому отсекаем по упаковке, а не по слову
 # «ternary» в имени: иначе в репозитории, где тернарное всё, не остаётся ни одного файла.
 _AUX_GGUF_RE = re.compile(
-    r"(^|/)(mmproj|mtp[-_]|.*imatrix|.*[-_]lora(?![a-z])|.*refusal[-_]direction|dflash|patch[-_][^/]*/)"
+    r"(^|/)(.*[-_]dspark(?![a-z])|mmproj|mtp[-_]|.*imatrix|.*[-_]lora(?![a-z])|.*refusal[-_]direction|dflash|patch[-_][^/]*/)"
     r"|[-_]draft\b|[-_]patch\.gguf$|[-_]patch[-_][\w-]*\.gguf$|fastmtp|[-_]p(?:tq|q)\d[._]\d", re.I)
 # Предпочтительный квант для кода: ниже Q4_K_M заметно сыпется генерация.
 # Имена в репозиториях разнородные (Q4_K_M, Q4_K-0731, q4km), поэтому ищем регулярками.

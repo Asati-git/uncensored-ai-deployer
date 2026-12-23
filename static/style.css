@@ -454,3 +454,10 @@ details.mini[open] { flex-basis: 100%; }
 /* длинное имя модели в шапке не должно переносить её на вторую строку */
 .pill { max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row.between + .job-now, .row.between + .log { margin-top: 10px; }
+
+/* ───────── несколько деплоев сразу ───────── */
+.job-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+.job-tabs button { display: inline-flex; gap: 8px; align-items: center; padding: 6px 12px; max-width: 100%; }
+.job-tabs button b { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 340px; }
+.job-tabs .on { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); }
+#d-parallel { margin: 12px 0; }
