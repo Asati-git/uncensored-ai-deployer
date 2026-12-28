@@ -45,6 +45,10 @@ startup-скрипт сам откатывается на `hermes`.
    | macOS, Linux | `./ui.sh` (один раз `chmod +x *.sh`) |
    | любая | `python3 app.py` |
 
+   Windows: Python ставится с [python.org](https://www.python.org/downloads/), в установщике включите
+   галочку «Add python.exe to PATH». Если в окне только слово `Python` и `Press any key to continue`,
+   а страница не открывается — Python не установлен: это отвечает заглушка Microsoft Store.
+
 2. Блок **«Осталось настроить»** вверху страницы: вставьте `API-ключ Clore.ai`
    ([кабинет Clore](https://clore.ai/register?ref_id=hwiqaztv) → Settings → API) и создайте пароль к своей
    модели одной кнопкой. HF-токен и Telegram — по желанию, на вкладке «Настройки».
